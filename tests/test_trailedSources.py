@@ -488,6 +488,47 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertTrue(result.success)
         self.assertFloatsAlmostEqual(np.abs(result.x[3]), trail.length, rtol=None, atol=1.0)
 
+    def testProfiledChiSq(self):
+        """Test that the profiled chi-squared equals the full chi-squared at
+        the best-fit flux, and that its gradient is accurate.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+
+        # Evaluate away from the truth so the gradient is not near zero.
+        params = np.array([trail.center.x + 0.3, trail.center.y - 0.2, 0.9*trail.length, trail.angle + 0.05])
+        chiSq, gradient, flux = model.computeProfiledChiSq(params)
+        fullParams = np.insert(params, 2, flux)
+        self.assertFloatsAlmostEqual(chiSq, model(fullParams), rtol=1e-8)
+
+        # The flux minimizes chi-squared, so the flux partial vanishes there.
+        fullGradient = np.array(model.gradient(fullParams))
+        self.assertFloatsAlmostEqual(fullGradient[2], 0.0, atol=1e-8*np.max(np.abs(fullGradient)))
+        self.assertFloatsAlmostEqual(np.array(gradient), np.delete(fullGradient, 2),
+                                     rtol=1e-6, atol=1e-8*np.max(np.abs(fullGradient)))
+
+        h = 1e-4
+        gradNum = np.array([(model.computeProfiledChiSq(params + h*step)[0]
+                             - model.computeProfiledChiSq(params - h*step)[0])/(2*h)
+                            for step in np.identity(len(params))])
+        self.assertFloatsAlmostEqual(np.array(gradient), gradNum, rtol=None,
+                                     atol=1e-4*np.max(np.abs(gradNum)))
+
+    def testVeresFlux(self):
+        """Test that the fitted flux does not depend on the Naive flux.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record["ext_trailedSources_Naive_flux"] = 0.8*trail.instFlux
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
+
     def testNoNaiveFlags(self):
         """Test that the plugin sets its flags when the Naive measurement is
         missing.

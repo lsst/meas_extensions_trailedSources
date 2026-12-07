@@ -74,7 +74,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     the flux in a given image pixel by convolving an axisymmetric Gaussian with
     a line. The model is parameterized by the total flux, trail length, angle
     from the x-axis, and the centroid. The best estimates are computed using a
-    chi-squared minimization.
+    chi-squared minimization. The model is linear in flux, so the flux is
+    solved for at each step and only the other parameters are fit.
 
     References
     ----------
@@ -152,10 +153,12 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         # Make VeresModel
         model = VeresModel(cutout)
 
-        # Do optimization with scipy
-        params = np.array([xc, yc, flux, length, theta])
+        # Do optimization with scipy. The flux is solved for at each step, so
+        # only the centroid, length, and angle are fit.
+        params = np.array([xc, yc, length, theta])
         results = sciOpt.minimize(
-            model, params, method=self.config.optimizerMethod, jac=model.gradient)
+            lambda p: model.computeProfiledChiSq(p)[:2], params, method=self.config.optimizerMethod,
+            jac=True)
 
         # Check if optimizer converged
         if not results.success:
@@ -164,7 +167,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             return
 
         # Calculate end points and reduced chi-squared
-        xc_fit, yc_fit, flux_fit, length_fit, theta_fit = results.x
+        xc_fit, yc_fit, length_fit, theta_fit = results.x
+        flux_fit = model.computeProfiledChiSq(results.x)[2]
         a = length_fit/2
         x0_fit = xc_fit - a * np.cos(theta_fit)
         y0_fit = yc_fit - a * np.sin(theta_fit)

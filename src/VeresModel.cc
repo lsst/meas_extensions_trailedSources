@@ -127,6 +127,52 @@ std::tuple<double, std::vector<double>> VeresModel::computeFluxWithGradient(std:
     return results;
 }
 
+std::tuple<double, std::vector<double>, double> VeresModel::computeProfiledChiSq(
+        std::vector<double> const& params) const {
+
+    double xc = params[0];     // Centroid x
+    double yc = params[1];     // Centroid y
+    double length = params[2]; // Trail length
+    double theta = params[3];  // Angle from +x-axis
+
+    // Positions of xc, yc, length, and theta in the five-parameter gradient
+    std::array<int, 4> const FULL_INDEX = {0, 1, 3, 4};
+
+    // Variance-weighted sums over pixels i of data d, unit-flux model u, and
+    // its partial derivatives u_k.
+    double dd = 0.0;  // sum_i d_i*d_i/var_i
+    double ud = 0.0;  // sum_i u_i*d_i/var_i
+    double uu = 0.0;  // sum_i u_i*u_i/var_i
+    std::array<double, 4> gradUd = {0.0, 0.0, 0.0, 0.0};  // sum_i u_(i,k)*d_i/var_i
+    std::array<double, 4> gradUu = {0.0, 0.0, 0.0, 0.0};  // sum_i u_(i,k)*u_i/var_i
+    for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
+        ImageF::Array::Reference dataRow = _data[yIndex];
+        ImageF::Array::Reference varRow = _variance[yIndex];
+        for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            double data = dataRow[xIndex];
+            double weight = 1.0/varRow[xIndex];
+            auto [model, gradModel] = _computeModelWithGradient(xp, yp, xc, yc, 1.0, length, theta);
+            dd += data*data*weight;
+            ud += model*data*weight;
+            uu += model*model*weight;
+            for (int k = 0; k < 4; ++k) {
+                gradUd[k] += gradModel[FULL_INDEX[k]]*data*weight;
+                gradUu[k] += gradModel[FULL_INDEX[k]]*model*weight;
+            }
+        }
+    }
+
+    // Chi-squared is stationary in flux at the best-fit flux, so its gradient
+    // is the partial derivative with the flux held there.
+    double flux = ud/uu;
+    double chiSq = dd - flux*ud;
+    std::vector<double> gradChiSq = {0.0, 0.0, 0.0, 0.0};
+    for (int k = 0; k < 4; ++k) {
+        gradChiSq[k] = -2.0*flux*(gradUd[k] - flux*gradUu[k]);
+    }
+    return std::make_tuple(chiSq, gradChiSq, flux);
+}
+
 std::shared_ptr<ImageF> VeresModel::computeModelImage(std::vector<double> const& params) const {
     double xc = params[0];     // Centroid x
     double yc = params[1];     // Centroid y

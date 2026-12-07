@@ -120,6 +120,28 @@ public:
      */
     std::tuple<double, std::vector<double>> computeFluxWithGradient(std::vector<double> const& params) const;
 
+    /**
+     * Compute chi-squared at the best-fit flux, and its gradient.
+     *
+     * The model is linear in flux, so for a fixed centroid, length, and angle
+     * the flux that minimizes chi-squared is solved for directly. Fitting the
+     * remaining four parameters with this function reaches the same minimum
+     * as fitting all five with operator() and gradient().
+     *
+     * @param params Model parameters, without the flux.
+     *
+     * @return The chi-squared, its gradient with respect to params, and the
+     *     best-fit flux [count].
+     *
+     * @note The params vector contains the following model parameters:
+     *     - Centroid x: X-coordinate of the centroid in given image [pixels].
+     *     - Centroid y: Y-coordinate of the centroid in given image [pixels].
+     *     - Length: Length of the trail [pixels].
+     *     - Angle: Angle from the +x-axis [radians].
+     */
+    std::tuple<double, std::vector<double>, double> computeProfiledChiSq(
+            std::vector<double> const& params) const;
+
     /// Compute an image for a trail generated from the Veres model.
     std::shared_ptr<ImageF> computeModelImage(std::vector<double> const& params) const;
 
