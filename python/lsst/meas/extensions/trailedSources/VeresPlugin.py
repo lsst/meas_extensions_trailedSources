@@ -140,8 +140,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         length = measRecord.get("ext_trailedSources_Naive_length")
         theta = measRecord.get("ext_trailedSources_Naive_angle")
         if not np.isfinite(flux) or not np.isfinite(length) or not np.isfinite(theta):
-            self.flagHandler.setValue(measRecord, self.NO_NAIVE.number)
-            self.flagHandler.setValue(measRecord, self.FAILURE.number)
+            self.flagHandler.setValue(measRecord, self.NO_NAIVE.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             return
 
         # Get exposure cutout
@@ -159,8 +159,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
 
         # Check if optimizer converged
         if not results.success:
-            self.flagHandler.setValue(measRecord, self.NON_CONVERGE.number)
-            self.flagHandler.setValue(measRecord, self.FAILURE.number)
+            self.flagHandler.setValue(measRecord, self.NON_CONVERGE.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             return
 
         # Calculate end points and reduced chi-squared

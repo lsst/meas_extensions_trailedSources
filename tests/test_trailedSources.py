@@ -22,7 +22,9 @@
 #
 
 import numpy as np
+import scipy.optimize
 import unittest
+import unittest.mock
 import lsst.utils.tests
 import lsst.meas.extensions.trailedSources
 from scipy.optimize import check_grad
@@ -439,6 +441,55 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         diff = (angleErrMean - angleStd) / angleErrMean
         self.assertGreater(diff, -0.1)
         self.assertLess(diff, 0.6)
+
+
+class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
+    """Tests of the Veres model and plugin outside the parameterized cases.
+    """
+
+    def setUp(self):
+        self.bbox = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Extent2I(140, 140))
+        self.dataset = TrailedTestDataset(self.bbox)
+
+    def _runVeres(self, trail):
+        """Run the Naive and Veres plugins on one trailed source.
+        """
+        self.dataset.addTrailedSource(trail)
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        task = self.makeSingleFrameMeasurementTask(config=config)
+        exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
+        task.run(catalog, exposure)
+        return task.plugins["ext_trailedSources_Veres"], catalog[0], exposure
+
+    def testNoNaiveFlags(self):
+        """Test that the plugin sets its flags when the Naive measurement is
+        missing.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record["ext_trailedSources_Naive_flux"] = np.nan
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_noNaive"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_nonConvergence"])
+
+    def testNonConvergenceFlags(self):
+        """Test that the plugin sets its flags when the optimizer does not
+        converge.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        failed = scipy.optimize.OptimizeResult(success=False)
+        with unittest.mock.patch.object(scipy.optimize, "minimize", return_value=failed):
+            plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_nonConvergence"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_noNaive"])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
