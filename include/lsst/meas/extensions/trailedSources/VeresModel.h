@@ -25,6 +25,11 @@
 #ifndef LSST_MEAS_EXTENSIONS_TRAILEDSOURCES_VERES_MODEL_H
 #define LSST_MEAS_EXTENSIONS_TRAILEDSOURCES_VERES_MODEL_H
 
+#include <array>
+#include <tuple>
+#include <utility>
+#include <vector>
+
 #include "ndarray.h"
 
 #include "lsst/geom.h"
@@ -139,7 +144,7 @@ private:
                          double flux, double length, double theta) const noexcept;
 
     /**
-     * Computes the gradient of the Veres et al. 2012 model for a given pixel located at (x,y).
+     * Computes the Veres et al. 2012 model and its gradient for a given pixel located at (x,y).
      *
      * @param[in] x x-coordinate of a pixel in the image [pixels].
      * @param[in] y y-coordinate of a pixel in the image [pixels].
@@ -149,10 +154,12 @@ private:
      * @param[in] length Length of the trail [pixels].
      * @param[in] theta Angle of the trail from the +x-axis [radians].
      *
-     * @return Gradient of the model with respect to each of the input parameters.
+     * @return Value of the model, and its gradient with respect to xc, yc,
+     *     flux, length, and theta.
      */
-    std::array<double, 5> _computeGradient(double x, double y, double xc, double yc,
-                         double flux, double length, double theta) const noexcept;
+    std::pair<double, std::array<double, 5>> _computeModelWithGradient(
+            double x, double y, double xc, double yc,
+            double flux, double length, double theta) const noexcept;
 
     double _sigma;           // PSF sigma
     lsst::geom::Box2I _bbox; // Data bounding box

@@ -81,9 +81,8 @@ std::vector<double> VeresModel::gradient(std::vector<double> const& params) cons
         ImageF::Array::Reference dataRow = _data[yIndex];
         ImageF::Array::Reference varRow = _variance[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
-            double model = _computeModel(xp,yp,xc,yc,flux,length,theta);
+            auto [model, gradModel] = _computeModelWithGradient(xp,yp,xc,yc,flux,length,theta);
             double gradDiff = -2.0 * (dataRow[xIndex] - model) / varRow[xIndex];
-            std::array<double, 5> gradModel = _computeGradient(xp,yp,xc,yc,flux,length,theta);
             for (int k=0; k<5; ++k) {
                 gradChiSq[k] += gradModel[k] * gradDiff;
             }
@@ -109,8 +108,7 @@ std::tuple<double, std::vector<double>> VeresModel::computeFluxWithGradient(std:
         ImageF::Array::Reference dataRow = _data[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
             double data = dataRow[xIndex];
-            double model = _computeModel(xp, yp, xc, yc, 1.0, length, theta);
-            std::array<double, 5> gradModel = _computeGradient(xp, yp, xc, yc, 1.0, length, theta);
+            auto [model, gradModel] = _computeModelWithGradient(xp, yp, xc, yc, 1.0, length, theta);
             m2 += model*model;
             md += model*dataRow[xIndex];
             for (int k=0; k<5; ++k) {
@@ -158,8 +156,9 @@ double VeresModel::_computeModel(double x, double y, double xc, double yc,
     return flux * A * (B - C) / (length * 2 * sqrt(2.0 * geom::PI) * _sigma);
 }
 
-std::array<double, 5> VeresModel::_computeGradient(double x, double y, double xc, double yc,
-                                  double flux, double length, double theta) const noexcept {
+std::pair<double, std::array<double, 5>> VeresModel::_computeModelWithGradient(
+        double x, double y, double xc, double yc,
+        double flux, double length, double theta) const noexcept {
     double xp = (x-xc)*cos(theta) + (y-yc)*sin(theta);
     double yp = (x-xc)*sin(theta) - (y-yc)*cos(theta);
 
@@ -193,13 +192,13 @@ std::array<double, 5> VeresModel::_computeGradient(double x, double y, double xc
     double dfdyc = dfdxp*dxpdyc + dfdyp*dypdyc;
     double dfdTheta = dfdxp*dxpdTheta + dfdyp*dypdTheta;
 
-    double dfdFlux = _computeModel(x,y,xc,yc,1.0,length,theta); // dfdFlux = f / flux
+    double dfdFlux = eypSq*(erfPlus + erfMinus)/(2.0*length*sqrt2Pi*_sigma); // dfdFlux = f / flux
 
     double dfdLength = flux2L/(length*sqrt2Pi*_sigma)*eypSq*(length/(sqrt2Pi*_sigma)*
         (expMinus + expPlus) - erfMinus - erfPlus);
 
     std::array<double, 5> gradModel = {dfdxc, dfdyc, dfdFlux, dfdLength, dfdTheta};
-    return gradModel;
+    return std::make_pair(flux*dfdFlux, gradModel);
 }
 
 }}}} // lsst::meas::extensions::trailedSources
