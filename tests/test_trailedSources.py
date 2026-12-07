@@ -464,6 +464,30 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         task.run(catalog, exposure)
         return task.plugins["ext_trailedSources_Veres"], catalog[0], exposure
 
+    def testLongTrailGradient(self):
+        """Test that the model gradient stays finite and accurate for a trail
+        much longer than the PSF, and that a fit seeded away from the truth
+        recovers the length.
+        """
+        trail = TrailedSource(100000.0, 80.0, 0.3, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+
+        params = np.array([trail.center.x, trail.center.y, trail.instFlux, trail.length, trail.angle])
+        gradient = model.gradient(params)
+        self.assertTrue(np.all(np.isfinite(gradient)))
+        h = 1e-4
+        gradNum = np.array([(model(params + h*step) - model(params - h*step))/(2*h)
+                            for step in np.identity(len(params))])
+        self.assertFloatsAlmostEqual(gradient, gradNum, rtol=None,
+                                     atol=1e-4*np.max(np.abs(gradNum)))
+
+        start = params * np.array([1.0, 1.0, 0.9, 0.8, 1.0]) + np.array([0.5, -0.5, 0.0, 0.0, 0.02])
+        result = scipy.optimize.minimize(model, start, method="L-BFGS-B", jac=model.gradient)
+        self.assertTrue(result.success)
+        self.assertFloatsAlmostEqual(np.abs(result.x[3]), trail.length, rtol=None, atol=1.0)
+
     def testNoNaiveFlags(self):
         """Test that the plugin sets its flags when the Naive measurement is
         missing.

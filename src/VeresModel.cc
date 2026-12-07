@@ -176,10 +176,10 @@ std::array<double, 5> VeresModel::_computeGradient(double x, double y, double xc
     double erfPlus = erf(lengthPlus/(2.0*sqrt2*_sigma));
     double erfMinus = erf(lengthMinus/(2.0*sqrt2*_sigma));
     double expPlus = exp(-lengthPlus*lengthPlus/sigmaSq8);
+    double expMinus = exp(-lengthMinus*lengthMinus/sigmaSq8);
 
     // Compute partials wrt the transformed coordinates
-    double dfdxp = flux2L/(geom::PI*sigmaSq)*exp(-4.0*ypSq/sigmaSq8)*expPlus*
-        (1.0 - exp(length*xp/sigmaSq));
+    double dfdxp = flux2L/(geom::PI*sigmaSq)*eypSq*(expPlus - expMinus);
     double dfdyp = -flux2L*yp/(sqrt2Pi*_sigma*sigmaSq)*eypSq*(erfMinus+erfPlus);
 
     // Use the chain rule to get partials wrt the centroid and rotation angle
@@ -196,7 +196,7 @@ std::array<double, 5> VeresModel::_computeGradient(double x, double y, double xc
     double dfdFlux = _computeModel(x,y,xc,yc,1.0,length,theta); // dfdFlux = f / flux
 
     double dfdLength = flux2L/(length*sqrt2Pi*_sigma)*eypSq*(length/(sqrt2Pi*_sigma)*
-        (exp(-lengthMinus*lengthMinus/sigmaSq8)+expPlus) - erfMinus - erfPlus);
+        (expMinus + expPlus) - erfMinus - erfPlus);
 
     std::array<double, 5> gradModel = {dfdxc, dfdyc, dfdFlux, dfdLength, dfdTheta};
     return gradModel;
