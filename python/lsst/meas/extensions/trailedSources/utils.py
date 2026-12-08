@@ -22,7 +22,9 @@
 #
 
 # Common functions for trail measurements
-__all__ = ("getMeasurementCutout", "getBadMaskBits")
+__all__ = ("getMeasurementCutout", "getBadMaskBits", "getAxes")
+
+import numpy as np
 
 
 def getMeasurementCutout(measRecord, exposure):
@@ -54,3 +56,28 @@ def getBadMaskBits(mask, planes):
     """
     registered = mask.getMaskPlaneDict()
     return mask.getPlaneBitMask([plane for plane in planes if plane in registered])
+
+
+def _axisMoments(ixx, iyy, ixy):
+    """Return the second moments along the major and minor axes.
+    """
+    disc = np.sqrt((ixx - iyy)**2 + 4*ixy**2)
+    return 0.5*(ixx + iyy + disc), 0.5*(ixx + iyy - disc)
+
+
+def getAxes(ixx, iyy, ixy):
+    """Return the major and minor axes of second moments.
+
+    Parameters
+    ----------
+    ixx, iyy, ixy : `float`
+        Second moments [pixels^2].
+
+    Returns
+    -------
+    major, minor : `float`
+        Square roots of the second moments along the major and minor axes
+        [pixels]; the minor axis is zero if its moment is not positive.
+    """
+    major, minor = _axisMoments(ixx, iyy, ixy)
+    return np.sqrt(major), np.sqrt(max(minor, 0.0))

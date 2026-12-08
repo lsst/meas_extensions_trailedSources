@@ -32,7 +32,7 @@ from lsst.meas.base import FlagHandler, FlagDefinitionList, SafeCentroidExtracto
 
 from ._trailedSources import VeresModel
 from .NaivePlugin import SingleFrameNaiveTrailPlugin
-from .utils import getMeasurementCutout, getBadMaskBits
+from .utils import getMeasurementCutout, getBadMaskBits, getAxes
 
 __all__ = ("SingleFrameVeresTrailConfig", "SingleFrameVeresTrailPlugin")
 
@@ -50,6 +50,38 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         doc="Mask planes of pixels to leave out of the fit.",
         dtype=str,
         default=["NO_DATA", "BAD"]
+    )
+    minEllipticityRatio = Field(
+        doc="Only fit sources that are more elliptical than the PSF of the image.",
+        dtype=float,
+        default=1.0,
+        check=lambda x: x >= 0,
+    )
+    minMajorAxisRatio = Field(
+        doc="Also restrict fits to sources that are more extended along their major axis than the PSF.",
+        dtype=float,
+        default=1.0,
+        check=lambda x: x >= 0,
+    )
+    minMinorAxisRatio = Field(
+        doc="Only fit sources that are a reasonable width on their minor axis. Trailed sources should "
+            "still be PSF-like perpendicular to the trail, and narrower sources are likely artifacts.",
+        dtype=float,
+        default=0.75,
+        check=lambda x: x >= 0,
+    )
+    maxMinorAxisRatio = Field(
+        doc="Only fit sources that are a reasonable width on their minor axis. Trailed sources should "
+            "still be PSF-like perpendicular to the trail.",
+        dtype=float,
+        default=2.0,
+        check=lambda x: x > 0,
+    )
+    doSkipNegativePeaks = Field(
+        doc="Leave out sources with a negative peak in their footprint, such as dipoles. "
+        "They will have flag_negativePeak set.",
+        dtype=bool,
+        default=True,
     )
 
 
@@ -81,6 +113,15 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     from the x-axis, and the centroid. The best estimates are computed using a
     chi-squared minimization. The model is linear in flux, so the flux is
     solved for at each step and only the other parameters are fit.
+
+    The fit starts from the Naive centroid, length, and angle. A source is fit
+    only if it has a Naive measurement, its footprint has no negative peak,
+    and it has the shape of a trail. The shape cuts compare
+    the major and minor axes of the adaptive moments the Naive measurement
+    used to those of the PSF at its average position: the source must be more
+    elongated than the PSF (``minEllipticityRatio``), longer
+    (``minMajorAxisRatio``), and about as wide (``minMinorAxisRatio``,
+    ``maxMinorAxisRatio``).
 
     References
     ----------
@@ -120,6 +161,11 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.FAILURE = flagDefs.addFailureFlag("No trailed-sources measured")
         self.NON_CONVERGE = flagDefs.add("flag_nonConvergence", "Optimizer did not converge")
         self.NO_NAIVE = flagDefs.add("flag_noNaive", "Naive measurement contains NaNs")
+        self.SKIPPED = flagDefs.add("flag_skipped", "The source shape fails a cut against the PSF shape "
+                                    "(minEllipticityRatio, minMajorAxisRatio, minMinorAxisRatio, "
+                                    "maxMinorAxisRatio); not fit")
+        self.NEGATIVE_PEAK = flagDefs.add("flag_negativePeak", "The footprint has a negative peak "
+                                          "(doSkipNegativePeaks); not fit")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
 
         self.centroidExtractor = SafeCentroidExtractor(schema, name)
@@ -148,17 +194,26 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         flux = measRecord.get("ext_trailedSources_Naive_flux")
         length = measRecord.get("ext_trailedSources_Naive_length")
         theta = measRecord.get("ext_trailedSources_Naive_angle")
+        footprint = measRecord.getFootprint()
+        if self.config.doSkipNegativePeaks and any(peak.getPeakValue() < 0 for peak in footprint.getPeaks()):
+            self.flagHandler.setValue(measRecord, self.NEGATIVE_PEAK.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            return
         if not np.isfinite(flux) or not np.isfinite(length) or not np.isfinite(theta):
             self.flagHandler.setValue(measRecord, self.NO_NAIVE.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             return
+        # The moments the Naive measurement used.
+        if measRecord.get("ext_trailedSources_Naive_algorithmKey") == 1:
+            moments = [measRecord.get(f"base_SdssShape_{m}") for m in ("xx", "yy", "xy")]
+        else:
+            moments = measRecord.getShape().getParameterVector()
+        if not self._isTrailShape(moments, exposure.getPsf()):
+            self.flagHandler.setValue(measRecord, self.SKIPPED.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            return
 
-        # Get exposure cutout
-        # sigma = exposure.getPsf().getSigma()
-        # cutout = getMeasurementCutout(exposure, xc, yc, length, sigma)
         cutout = getMeasurementCutout(measRecord, exposure)
-
-        # Make VeresModel
         model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
 
         # Do optimization with scipy. The flux is solved for at each step, so
@@ -199,6 +254,30 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         measRecord.set(self.keyLength, length_fit)
         measRecord.set(self.keyTheta, theta_fit)
         measRecord.set(self.keyRChiSq, rChiSq)
+
+    def _isTrailShape(self, moments, psf):
+        """Return whether second moments pass the shape cuts against the PSF.
+
+        Parameters
+        ----------
+        moments : `list` [`float`]
+            Ixx, Iyy, Ixy of the source [pixels^2].
+        psf : `lsst.afw.detection.Psf`
+            PSF of the exposure.
+
+        Returns
+        -------
+        isTrail : `bool`
+            Whether the source passes every shape cut.
+        """
+        psfShape = psf.computeShape(psf.getAveragePosition())
+        psfMajor, psfMinor = getAxes(psfShape.getIxx(), psfShape.getIyy(), psfShape.getIxy())
+        major, minor = getAxes(*moments)
+        # The ellipticity cut major/minor >= ratio*psfMajor/psfMinor is
+        # multiplied out, so that a minor axis of zero passes it.
+        return (major*psfMinor >= self.config.minEllipticityRatio*psfMajor*minor
+                and major >= self.config.minMajorAxisRatio*psfMajor
+                and self.config.minMinorAxisRatio*psfMinor <= minor <= self.config.maxMinorAxisRatio*psfMinor)
 
     def fail(self, measRecord, error=None):
         """Record failure
