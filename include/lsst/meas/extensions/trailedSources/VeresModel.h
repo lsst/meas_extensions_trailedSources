@@ -57,9 +57,14 @@ public:
     /**
      * Constructor for VeresModel.
      *
+     * Pixels with a non-finite image or variance value, or a variance that is
+     * not positive, are left out of every sum over pixels, as are pixels with
+     * any of the badMask bits set.
+     *
      * @param data Exposure passed from the measurement task.
+     * @param badMask Mask bits of pixels to leave out.
      */
-    explicit VeresModel(ExposureF const& data);
+    explicit VeresModel(ExposureF const& data, afw::image::MaskPixel badMask = 0);
 
     VeresModel(VeresModel const &) = default;
     VeresModel(VeresModel &&) = default;
@@ -148,6 +153,9 @@ public:
     /// Return the PSF sigma.
     double getSigma() const noexcept { return _sigma; }
 
+    /// Return the number of pixels used in the sums over pixels.
+    int getNumGoodPixels() const noexcept { return _numGoodPixels; }
+
 private:
     /**
      * Computes the Veres et al. 2012 model for a given pixel located at (x,y).
@@ -186,7 +194,8 @@ private:
     double _sigma;           // PSF sigma
     lsst::geom::Box2I _bbox; // Data bounding box
     ImageF::Array _data;     // Image array of exposure
-    ImageF::Array _variance; // Variance array of exposure
+    ndarray::Array<double, 2, 2> _weight; // Inverse variance, zero for pixels left out
+    int _numGoodPixels;      // Number of pixels with non-zero weight
 };
 
 }}}} // lsst::meas::extensions::trailedSources

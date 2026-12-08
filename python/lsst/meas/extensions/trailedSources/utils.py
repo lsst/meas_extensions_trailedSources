@@ -22,7 +22,7 @@
 #
 
 # Common functions for trail measurements
-__all__ = ("getMeasurementCutout")
+__all__ = ("getMeasurementCutout", "getBadMaskBits")
 
 
 def getMeasurementCutout(measRecord, exposure):
@@ -34,3 +34,23 @@ def getMeasurementCutout(measRecord, exposure):
     bbox.clip(exposure.getBBox())
     cutout = exposure.Factory(exposure, bbox)
     return cutout
+
+
+def getBadMaskBits(mask, planes):
+    """Return the bitmask of the named mask planes.
+
+    Parameters
+    ----------
+    mask : `lsst.afw.image.Mask`
+        Mask that supplies the plane bits.
+    planes : `list` [`str`]
+        Names of mask planes. Names that are not registered mask planes are
+        ignored.
+
+    Returns
+    -------
+    bits : `int`
+        Bitmask with the bits of the registered planes set.
+    """
+    registered = mask.getMaskPlaneDict()
+    return mask.getPlaneBitMask([plane for plane in planes if plane in registered])

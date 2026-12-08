@@ -22,6 +22,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <cmath>
+
 #include "lsst/geom.h"
 #include "lsst/afw/image.h"
 #include "lsst/afw/detection.h"
@@ -37,11 +39,27 @@ using ExposureF = afw::image::Exposure<float>;
 using std::sin, std::cos, std::sqrt, std::exp, std::erf;
 
 VeresModel::VeresModel(
-    ExposureF const& data
+    ExposureF const& data,
+    afw::image::MaskPixel badMask
 ) : _sigma(data.getPsf()->computeShape(data.getPsf()->getAveragePosition()).getTraceRadius()),
     _bbox(data.getBBox()),
     _data(data.getMaskedImage().getImage()->getArray()),
-    _variance(data.getMaskedImage().getVariance()->getArray()) {}
+    _weight(ndarray::allocate(_bbox.getHeight(), _bbox.getWidth())),
+    _numGoodPixels(0) {
+    auto const variance = data.getMaskedImage().getVariance()->getArray();
+    auto const mask = data.getMaskedImage().getMask()->getArray();
+    for (int yIndex = 0; yIndex < _bbox.getHeight(); ++yIndex) {
+        for (int xIndex = 0; xIndex < _bbox.getWidth(); ++xIndex) {
+            double var = variance[yIndex][xIndex];
+            bool isGood = std::isfinite(_data[yIndex][xIndex]) && std::isfinite(var) && var > 0.0 &&
+                          (mask[yIndex][xIndex] & badMask) == 0;
+            _weight[yIndex][xIndex] = isGood ? 1.0/var : 0.0;
+            if (isGood) {
+                ++_numGoodPixels;
+            }
+        }
+    }
+}
 
 double VeresModel::operator()(std::vector<double> const& params) const {
 
@@ -56,11 +74,15 @@ double VeresModel::operator()(std::vector<double> const& params) const {
     // Loop is adapted from lsst::afw::detection::Psf::computeKernelImage()
     for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
         ImageF::Array::Reference dataRow = _data[yIndex];
-        ImageF::Array::Reference varRow = _variance[yIndex];
+        auto weightRow = _weight[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            double weight = weightRow[xIndex];
+            if (weight == 0.0) {
+                continue;
+            }
             double model = _computeModel(xp,yp,xc,yc,flux,length,theta);
             double diff = dataRow[xIndex] - model;
-            chiSq += diff*diff/varRow[xIndex];
+            chiSq += diff*diff*weight;
         }
     }
 
@@ -79,10 +101,14 @@ std::vector<double> VeresModel::gradient(std::vector<double> const& params) cons
     std::vector<double> gradChiSq = {0.0,0.0,0.0,0.0,0.0};
     for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
         ImageF::Array::Reference dataRow = _data[yIndex];
-        ImageF::Array::Reference varRow = _variance[yIndex];
+        auto weightRow = _weight[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            double weight = weightRow[xIndex];
+            if (weight == 0.0) {
+                continue;
+            }
             auto [model, gradModel] = _computeModelWithGradient(xp,yp,xc,yc,flux,length,theta);
-            double gradDiff = -2.0 * (dataRow[xIndex] - model) / varRow[xIndex];
+            double gradDiff = -2.0 * (dataRow[xIndex] - model) * weight;
             for (int k=0; k<5; ++k) {
                 gradChiSq[k] += gradModel[k] * gradDiff;
             }
@@ -106,7 +132,12 @@ std::tuple<double, std::vector<double>> VeresModel::computeFluxWithGradient(std:
     std::vector<double> gradmm = {0.0, 0.0, 0.0, 0.0, 0.0};  // sum_i (gradModel_(i,k)*model_i)
     for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
         ImageF::Array::Reference dataRow = _data[yIndex];
+        auto weightRow = _weight[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            // The flux is unweighted, but uses the same pixels as the fits.
+            if (weightRow[xIndex] == 0.0) {
+                continue;
+            }
             double data = dataRow[xIndex];
             auto [model, gradModel] = _computeModelWithGradient(xp, yp, xc, yc, 1.0, length, theta);
             m2 += model*model;
@@ -147,10 +178,13 @@ std::tuple<double, std::vector<double>, double> VeresModel::computeProfiledChiSq
     std::array<double, 4> gradUu = {0.0, 0.0, 0.0, 0.0};  // sum_i u_(i,k)*u_i/var_i
     for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
         ImageF::Array::Reference dataRow = _data[yIndex];
-        ImageF::Array::Reference varRow = _variance[yIndex];
+        auto weightRow = _weight[yIndex];
         for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            double weight = weightRow[xIndex];
+            if (weight == 0.0) {
+                continue;
+            }
             double data = dataRow[xIndex];
-            double weight = 1.0/varRow[xIndex];
             auto [model, gradModel] = _computeModelWithGradient(xp, yp, xc, yc, 1.0, length, theta);
             dd += data*data*weight;
             ud += model*data*weight;

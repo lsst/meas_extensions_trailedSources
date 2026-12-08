@@ -24,7 +24,7 @@
 import numpy as np
 import scipy.optimize as sciOpt
 
-from lsst.pex.config import Field
+from lsst.pex.config import Field, ListField
 
 from lsst.meas.base.pluginRegistry import register
 from lsst.meas.base import SingleFramePlugin, SingleFramePluginConfig
@@ -32,7 +32,7 @@ from lsst.meas.base import FlagHandler, FlagDefinitionList, SafeCentroidExtracto
 
 from ._trailedSources import VeresModel
 from .NaivePlugin import SingleFrameNaiveTrailPlugin
-from .utils import getMeasurementCutout
+from .utils import getMeasurementCutout, getBadMaskBits
 
 __all__ = ("SingleFrameVeresTrailConfig", "SingleFrameVeresTrailPlugin")
 
@@ -45,6 +45,11 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         doc="Optimizer method for scipy.optimize.minimize",
         dtype=str,
         default="L-BFGS-B"
+    )
+    badMaskPlanes = ListField(
+        doc="Mask planes of pixels to leave out of the fit.",
+        dtype=str,
+        default=["NO_DATA", "BAD"]
     )
 
 
@@ -154,7 +159,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         cutout = getMeasurementCutout(measRecord, exposure)
 
         # Make VeresModel
-        model = VeresModel(cutout)
+        model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
 
         # Do optimization with scipy. The flux is solved for at each step, so
         # only the centroid, length, and angle are fit.
@@ -181,7 +186,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         y0_fit = yc_fit - a * np.sin(theta_fit)
         x1_fit = xc_fit + a * np.cos(theta_fit)
         y1_fit = yc_fit + a * np.sin(theta_fit)
-        rChiSq = results.fun / (cutout.image.array.size - 5)
+        rChiSq = results.fun / (model.numGoodPixels - 5)
 
         # Set keys
         measRecord.set(self.keyXC, xc_fit)

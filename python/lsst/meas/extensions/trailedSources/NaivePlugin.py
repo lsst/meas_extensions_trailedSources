@@ -34,7 +34,7 @@ from lsst.meas.base import FlagHandler, FlagDefinitionList
 import lsst.pex.config
 
 from ._trailedSources import VeresModel
-from .utils import getMeasurementCutout
+from .utils import getMeasurementCutout, getBadMaskBits
 
 __all__ = ("SingleFrameNaiveTrailConfig", "SingleFrameNaiveTrailPlugin")
 
@@ -46,6 +46,11 @@ class SingleFrameNaiveTrailConfig(SingleFramePluginConfig):
         dtype=float,
         default=1e10,
         doc="Maximum calculated model flux before falling back on aperture flux."
+    )
+    badMaskPlanes = lsst.pex.config.ListField(
+        dtype=str,
+        default=["NO_DATA", "BAD"],
+        doc="Mask planes of pixels to leave out of the model flux."
     )
 
 
@@ -229,7 +234,7 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
 
         # Compute flux assuming fixed parameters for VeresModel
         params = np.array([xc, yc, 1.0, length, theta])  # Flux = 1.0
-        model = VeresModel(cutout)
+        model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
         flux, gradFlux = model.computeFluxWithGradient(params)
 
         # Fall back to aperture flux
