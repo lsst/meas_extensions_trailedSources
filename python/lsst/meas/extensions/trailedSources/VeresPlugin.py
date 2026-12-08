@@ -133,7 +133,10 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         --------
         lsst.meas.base.SingleFramePlugin.measure
         """
+        # The fit measures its own centroid and only starts from the slot
+        # centroid, so a flagged slot centroid does not flag this plugin.
         xc, yc = self.centroidExtractor(measRecord, self.flagHandler)
+        self.flagHandler.setValue(measRecord, self.FAILURE.number, False)
 
         # Look at measRecord for Naive measurements
         # ASSUMES NAIVE ALREADY RAN

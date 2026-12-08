@@ -529,6 +529,17 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
 
+    def testFlaggedCentroid(self):
+        """Test that a flagged slot centroid does not flag a successful fit.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record.set(record.getTable().getCentroidSlot().getFlagKey(), True)
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+
     def testNoNaiveFlags(self):
         """Test that the plugin sets its flags when the Naive measurement is
         missing.
