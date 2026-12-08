@@ -169,15 +169,19 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             return
 
-        # Calculate end points and reduced chi-squared
+        # Calculate end points and reduced chi-squared. The model is unchanged
+        # by L -> -L and by theta -> theta + pi, so report a positive length
+        # and an angle in (-pi/2, pi/2], the range NaivePlugin uses.
         xc_fit, yc_fit, length_fit, theta_fit = results.x
         flux_fit = model.computeProfiledChiSq(results.x)[2]
+        length_fit = np.abs(length_fit)
+        theta_fit = np.pi/2 - (np.pi/2 - theta_fit) % np.pi
         a = length_fit/2
         x0_fit = xc_fit - a * np.cos(theta_fit)
         y0_fit = yc_fit - a * np.sin(theta_fit)
         x1_fit = xc_fit + a * np.cos(theta_fit)
         y1_fit = yc_fit + a * np.sin(theta_fit)
-        rChiSq = results.fun / (cutout.image.array.size - 6)
+        rChiSq = results.fun / (cutout.image.array.size - 5)
 
         # Set keys
         measRecord.set(self.keyXC, xc_fit)

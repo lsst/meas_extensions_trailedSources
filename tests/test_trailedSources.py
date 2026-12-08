@@ -529,6 +529,18 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
 
+    def testLengthAngleRange(self):
+        """Test that a fit seeded with a negative length and an angle off by
+        pi reports a positive length and an angle in (-pi/2, pi/2].
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        record["ext_trailedSources_Naive_length"] *= -1
+        record["ext_trailedSources_Naive_angle"] += np.pi
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_angle"], 0.5, atol=0.02)
+
     def testFlaggedCentroid(self):
         """Test that a flagged slot centroid does not flag a successful fit.
         """
