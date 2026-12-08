@@ -32,7 +32,7 @@ import lsst.afw.table as afwTable
 from lsst.meas.base.tests import AlgorithmTestCase
 from lsst.meas.extensions.trailedSources import SingleFrameNaiveTrailPlugin
 from lsst.meas.extensions.trailedSources import VeresModel
-from lsst.meas.extensions.trailedSources.utils import getMeasurementCutout
+from lsst.meas.extensions.trailedSources.utils import getMeasurementCutout, getAxes
 from lsst.utils.tests import classParameters
 try:
     import lsst.meas.extensions.shapeHSM  # noqa: F401
@@ -344,14 +344,15 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         compare the measured parameters to the true values.
         """
 
-        # Set up and run Veres measurement.
-        task = self.makeTrailedSourceMeasurementTask(
+        # Set up and run Veres measurement. Fit the short trails too, which
+        # the shape cuts would skip.
+        config = self.makeSingleFrameMeasurementConfig(
             plugin="ext_trailedSources_Veres",
-            dependencies=(
-                "base_SdssCentroid",
-                "base_SdssShape",
-                "ext_trailedSources_Naive")
-        )
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        config.plugins["ext_trailedSources_Veres"].minEllipticityRatio = 0.0
+        config.plugins["ext_trailedSources_Veres"].minMajorAxisRatio = 0.0
+        task = self.makeSingleFrameMeasurementTask(config=config)
         exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
         task.run(catalog, exposure)
         record = catalog[0]
@@ -451,14 +452,17 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.bbox = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Extent2I(140, 140))
         self.dataset = TrailedTestDataset(self.bbox)
 
-    def _runVeres(self, trail):
-        """Run the Naive and Veres plugins on one trailed source.
+    def _runVeres(self, trail, **veresConfig):
+        """Run the Naive and Veres plugins on one trailed source, with
+        optional Veres config overrides.
         """
         self.dataset.addTrailedSource(trail)
         config = self.makeSingleFrameMeasurementConfig(
             plugin="ext_trailedSources_Veres",
             dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
         config.slots.shape = "base_SdssShape"
+        for key, value in veresConfig.items():
+            setattr(config.plugins["ext_trailedSources_Veres"], key, value)
         task = self.makeSingleFrameMeasurementTask(config=config)
         exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
         task.run(catalog, exposure)
@@ -600,6 +604,48 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         plugin.measure(record, exposure)
         self.assertFalse(record["ext_trailedSources_Veres_flag"])
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+
+    def testShapeGates(self):
+        """Test that sources that fail a shape cut against the PSF are not
+        fit.
+        """
+        # On a round PSF with sigma 2 pixels a 10 pixel trail has a major
+        # axis of sqrt(2**2 + 10**2/12) = 3.51 pixels, a minor axis of 2
+        # pixels, and an ellipticity of 1.76.
+        _, record, _ = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_skipped"])
+
+        for config in [dict(minEllipticityRatio=2.0),
+                       dict(minMajorAxisRatio=2.0),
+                       dict(minMinorAxisRatio=1.1),
+                       dict(maxMinorAxisRatio=0.9)]:
+            self.setUp()
+            _, record, _ = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0), **config)
+            self.assertFalse(record["ext_trailedSources_Naive_flag"])
+            self.assertTrue(record["ext_trailedSources_Veres_flag"], msg=config)
+            self.assertTrue(record["ext_trailedSources_Veres_flag_skipped"], msg=config)
+            self.assertTrue(np.isnan(record["ext_trailedSources_Veres_length"]))
+
+    def testNegativePeakGate(self):
+        """Test that a source with a negative peak is not fit.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record.getFootprint().addPeak(75, 72, -100.0)
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_negativePeak"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_skipped"])
+
+    def testAxes(self):
+        """Test the major and minor axes of second moments.
+        """
+        self.assertFloatsAlmostEqual(np.array(getAxes(4.0, 1.0, 0.0)), np.array([2.0, 1.0]), rtol=1e-12)
+        self.assertFloatsAlmostEqual(np.array(getAxes(2.5, 2.5, 1.5)), np.array([2.0, 1.0]), rtol=1e-12)
+        self.assertFloatsAlmostEqual(np.array(getAxes(3.0, 3.0, 0.0)), np.sqrt([3.0, 3.0]), rtol=1e-12)
+        self.assertEqual(getAxes(1.0, 1.0, 1.0), (np.sqrt(2.0), 0.0))
 
     def testNoNaiveFlags(self):
         """Test that the plugin sets its flags when the Naive measurement is
