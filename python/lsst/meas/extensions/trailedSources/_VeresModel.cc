@@ -46,13 +46,15 @@ void wrapVeresModel(cpputils::python::WrapperCollection& wrappers) {
     wrappers.wrapType(
         py::classh<VeresModel>(wrappers.module, "VeresModel"),
         [](auto & mod, auto & cls) {
-            cls.def(py::init<afw::image::Exposure<float> const&>(), "data"_a);
+            cls.def(py::init<afw::image::Exposure<float> const&, afw::image::MaskPixel>(), "data"_a,
+                    "badMask"_a = 0);
             cls.def("__call__", &VeresModel::operator(), py::is_operator(), "params"_a);
             cls.def("gradient", &VeresModel::gradient, "params"_a);
             cls.def("computeFluxWithGradient", &VeresModel::computeFluxWithGradient, "params"_a);
             cls.def("computeProfiledChiSq", &VeresModel::computeProfiledChiSq, "params"_a);
             cls.def("computeModelImage", &VeresModel::computeModelImage, "params"_a);
             cls.def_property_readonly("sigma", &VeresModel::getSigma);
+            cls.def_property_readonly("numGoodPixels", &VeresModel::getNumGoodPixels);
     });
 }
 }}}} // lsst::meas::extensions::trailedSources

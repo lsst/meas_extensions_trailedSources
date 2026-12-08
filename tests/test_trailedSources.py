@@ -462,6 +462,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         task = self.makeSingleFrameMeasurementTask(config=config)
         exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
         task.run(catalog, exposure)
+        self.plugins = task.plugins
         return task.plugins["ext_trailedSources_Veres"], catalog[0], exposure
 
     def testLongTrailGradient(self):
@@ -528,6 +529,54 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFalse(record["ext_trailedSources_Veres_flag"])
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
+
+    def testModelMasking(self):
+        """Test that the model leaves out non-finite and masked pixels.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        nPixels = exposure.image.array.size
+        params = np.array([trail.center.x, trail.center.y, trail.length, trail.angle])
+        _, _, flux = VeresModel(exposure).computeProfiledChiSq(params)
+
+        # One NaN pixel and a block of BAD garbage on the trail.
+        exposure.image.array[70, 70] = np.nan
+        exposure.image.array[72:76, 73:78] = 1e6
+        exposure.mask.array[72:76, 73:78] |= exposure.mask.getPlaneBitMask("BAD")
+
+        model = VeresModel(exposure, badMask=exposure.mask.getPlaneBitMask("BAD"))
+        self.assertEqual(model.numGoodPixels, nPixels - 21)
+        chiSq, gradient, maskedFlux = model.computeProfiledChiSq(params)
+        self.assertTrue(np.isfinite(chiSq))
+        self.assertTrue(np.all(np.isfinite(gradient)))
+        self.assertFloatsAlmostEqual(maskedFlux, flux, rtol=0.01)
+        naiveFlux, _ = model.computeFluxWithGradient(np.insert(params, 2, 1.0))
+        self.assertFloatsAlmostEqual(naiveFlux, flux, rtol=0.01)
+
+        # Without the mask bits only the NaN pixel is left out.
+        unmasked = VeresModel(exposure)
+        self.assertEqual(unmasked.numGoodPixels, nPixels - 1)
+        self.assertGreater(unmasked.computeProfiledChiSq(params)[2], 2*flux)
+
+    def testMaskedPluginFlux(self):
+        """Test that zeroed NO_DATA pixels on the trail do not bias the Naive
+        and Veres fluxes.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        exposure.image.array[70:74, 71:75] = 0.0
+        exposure.mask.array[70:74, 71:75] |= exposure.mask.getPlaneBitMask("NO_DATA")
+
+        self.plugins["ext_trailedSources_Naive"].measure(record, exposure)
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Naive_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Naive_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
+        self.assertGreater(record["ext_trailedSources_Veres_rChiSq"], 0.8)
+        self.assertLess(record["ext_trailedSources_Veres_rChiSq"], 1.3)
 
     def testLengthAngleRange(self):
         """Test that a fit seeded with a negative length and an angle off by
