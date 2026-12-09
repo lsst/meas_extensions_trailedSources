@@ -23,6 +23,7 @@
 
 import numpy as np
 import scipy.optimize
+from scipy.special import erf
 import unittest
 import unittest.mock
 import lsst.utils.tests
@@ -647,6 +648,82 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(np.array(getAxes(3.0, 3.0, 0.0)), np.sqrt([3.0, 3.0]), rtol=1e-12)
         self.assertEqual(getAxes(1.0, 1.0, 1.0), (np.sqrt(2.0), 0.0))
 
+    def testFisherMatrix(self):
+        """Test the Fisher matrix against finite differences of the model.
+        """
+        trail = TrailedSource(100000.0, 20.0, 0.4, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+        sigma = model.sigma
+        y, x = np.mgrid[0:exposure.getHeight(), 0:exposure.getWidth()].astype(float)
+
+        def modelImage(p):
+            # Independent double-precision copy of the model.
+            xc, yc, flux, length, theta = p
+            xp = (x - xc)*np.cos(theta) + (y - yc)*np.sin(theta)
+            yp = (x - xc)*np.sin(theta) - (y - yc)*np.cos(theta)
+            return (flux*np.exp(-0.5*yp**2/sigma**2)
+                    * (erf((xp + length/2)/(np.sqrt(2)*sigma)) - erf((xp - length/2)/(np.sqrt(2)*sigma)))
+                    / (2*length*np.sqrt(2*np.pi)*sigma))
+
+        params = np.array([70.2, 69.9, 100000.0, 20.0, 0.4])
+        steps = np.array([1e-4, 1e-4, 1e-1, 1e-4, 1e-5])
+        columns = []
+        for k in range(5):
+            step = np.zeros(5)
+            step[k] = steps[k]
+            columns.append(((modelImage(params + step) - modelImage(params - step))/(2*steps[k])).ravel())
+        jacobian = np.array(columns).T
+        weight = 1.0/exposure.variance.array.astype(float).ravel()
+        expected = jacobian.T @ (jacobian*weight[:, None])
+        fisher = np.array(model.computeFisherMatrix(params))
+        # Compare each element to the scale set by its diagonal elements.
+        scale = np.sqrt(np.outer(np.diag(expected), np.diag(expected)))
+        self.assertFloatsAlmostEqual(fisher/scale, expected/scale, rtol=None, atol=1e-6)
+
+    def testVeresErrors(self):
+        """Test that the Veres uncertainties match the scatter of repeated
+        measurements, and that the sky errors follow the pixel errors.
+        """
+        trail = TrailedSource(20000.0, 15.0, 0.4, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        task = self.makeSingleFrameMeasurementTask(config=config)
+        names = ["centroid_x", "flux", "length", "angle"]
+        values = {name: [] for name in names}
+        errors = {name: [] for name in names}
+        for seed in range(150):
+            exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=seed)
+            task.run(catalog, exposure)
+            record = catalog[0]
+            if record["ext_trailedSources_Veres_flag"]:
+                continue
+            for name in names:
+                values[name].append(record[f"ext_trailedSources_Veres_{name}"])
+                errors[name].append(record[f"ext_trailedSources_Veres_{name}Err"])
+        self.assertGreater(len(values["flux"]), 100)
+        for name in names:
+            ratio = np.std(values[name])/np.median(errors[name])
+            self.assertGreater(ratio, 0.75, msg=name)
+            self.assertLess(ratio, 1.3, msg=name)
+
+        scale = exposure.getWcs().getPixelScale(lsst.geom.Point2D(70.0, 70.0)).asDegrees()
+        self.assertFloatsAlmostEqual(np.hypot(record["ext_trailedSources_Veres_raErr"],
+                                              record["ext_trailedSources_Veres_decErr"]),
+                                     scale*np.hypot(record["ext_trailedSources_Veres_centroid_xErr"],
+                                                    record["ext_trailedSources_Veres_centroid_yErr"]),
+                                     rtol=1e-3)
+        sky = exposure.getWcs().pixelToSky(record["ext_trailedSources_Veres_centroid_x"],
+                                           record["ext_trailedSources_Veres_centroid_y"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_ra"], sky.getRa().asDegrees(),
+                                     rtol=1e-12)
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], exposure.image[
+            record.getFootprint().getBBox()].array.size)
+
     def testNaiveRaDecErrUnits(self):
         """Test that the Naive RA/Dec errors are in degrees.
         """
@@ -684,6 +761,20 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertTrue(record["ext_trailedSources_Veres_flag"])
         self.assertTrue(record["ext_trailedSources_Veres_flag_nonConvergence"])
         self.assertFalse(record["ext_trailedSources_Veres_flag_noNaive"])
+
+    def testRaDecCov(self):
+        """Test the sky covariance against the pixel covariance.
+        """
+        _, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        prefix = "ext_trailedSources_Veres_"
+        xErr, yErr = record[prefix + "centroid_xErr"], record[prefix + "centroid_yErr"]
+        xyCov = record[prefix + "centroid_x_y_Cov"]
+        pixelCov = np.array([[xErr**2, xyCov], [xyCov, yErr**2]])
+        center = lsst.geom.Point2D(record[prefix + "centroid_x"], record[prefix + "centroid_y"])
+        jacobian = exposure.getWcs().linearizePixelToSky(center, lsst.geom.degrees).getLinear().getMatrix()
+        skyCov = jacobian @ pixelCov @ jacobian.T
+        self.assertFloatsAlmostEqual(record[prefix + "ra_dec_Cov"], skyCov[0, 1], rtol=1e-10)
+        self.assertFloatsAlmostEqual(record[prefix + "raErr"]**2, skyCov[0, 0], rtol=1e-10)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

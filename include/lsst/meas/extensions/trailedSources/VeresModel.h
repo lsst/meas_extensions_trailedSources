@@ -147,6 +147,20 @@ public:
     std::tuple<double, std::vector<double>, double> computeProfiledChiSq(
             std::vector<double> const& params) const;
 
+    /**
+     * Compute the Fisher information matrix of the model parameters.
+     *
+     * The matrix is the sum over the pixels used in the fit of the outer
+     * product of the model gradient, weighted by the inverse variance. Its
+     * inverse is the covariance of the parameters for a fit that reaches the
+     * chi-squared minimum, assuming independent Gaussian pixel noise.
+     *
+     * @param params Model parameters, in the order of operator().
+     *
+     * @return The 5x5 Fisher matrix, in the same parameter order.
+     */
+    std::array<std::array<double, 5>, 5> computeFisherMatrix(std::vector<double> const& params) const;
+
     /// Compute an image for a trail generated from the Veres model.
     std::shared_ptr<ImageF> computeModelImage(std::vector<double> const& params) const;
 

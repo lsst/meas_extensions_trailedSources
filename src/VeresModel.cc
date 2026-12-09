@@ -207,6 +207,40 @@ std::tuple<double, std::vector<double>, double> VeresModel::computeProfiledChiSq
     return std::make_tuple(chiSq, gradChiSq, flux);
 }
 
+std::array<std::array<double, 5>, 5> VeresModel::computeFisherMatrix(
+        std::vector<double> const& params) const {
+
+    double xc = params[0];     // Centroid x
+    double yc = params[1];     // Centroid y
+    double flux = params[2];   // Flux
+    double length = params[3]; // Trail length
+    double theta = params[4];  // Angle from +x-axis
+
+    std::array<std::array<double, 5>, 5> fisher = {};
+    for (int yIndex = 0, yp = _bbox.getBeginY(); yIndex < _bbox.getHeight(); ++yIndex, ++yp) {
+        auto weightRow = _weight[yIndex];
+        for (int xIndex = 0, xp = _bbox.getBeginX(); xIndex < _bbox.getWidth(); ++xIndex, ++xp) {
+            double weight = weightRow[xIndex];
+            if (weight == 0.0) {
+                continue;
+            }
+            std::array<double, 5> gradModel =
+                _computeModelWithGradient(xp, yp, xc, yc, flux, length, theta).second;
+            for (int i = 0; i < 5; ++i) {
+                for (int j = i; j < 5; ++j) {
+                    fisher[i][j] += weight*gradModel[i]*gradModel[j];
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < i; ++j) {
+            fisher[i][j] = fisher[j][i];
+        }
+    }
+    return fisher;
+}
+
 std::shared_ptr<ImageF> VeresModel::computeModelImage(std::vector<double> const& params) const {
     double xc = params[0];     // Centroid x
     double yc = params[1];     // Centroid y
