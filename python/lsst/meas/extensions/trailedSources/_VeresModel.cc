@@ -52,6 +52,7 @@ void wrapVeresModel(cpputils::python::WrapperCollection& wrappers) {
             cls.def("gradient", &VeresModel::gradient, "params"_a);
             cls.def("computeFluxWithGradient", &VeresModel::computeFluxWithGradient, "params"_a);
             cls.def("computeProfiledChiSq", &VeresModel::computeProfiledChiSq, "params"_a);
+            cls.def("computeFisherMatrix", &VeresModel::computeFisherMatrix, "params"_a);
             cls.def("computeModelImage", &VeresModel::computeModelImage, "params"_a);
             cls.def_property_readonly("sigma", &VeresModel::getSigma);
             cls.def_property_readonly("numGoodPixels", &VeresModel::getNumGoodPixels);

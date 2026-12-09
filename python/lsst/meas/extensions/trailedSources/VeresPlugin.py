@@ -24,6 +24,7 @@
 import numpy as np
 import scipy.optimize as sciOpt
 
+from lsst.geom import Point2D, degrees
 from lsst.pex.config import Field, ListField
 
 from lsst.meas.base.pluginRegistry import register
@@ -123,6 +124,11 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     (``minMajorAxisRatio``), and about as wide (``minMinorAxisRatio``,
     ``maxMinorAxisRatio``).
 
+    The uncertainties come from the inverse of the Fisher matrix of all five
+    parameters at the fit, so each one includes the uncertainty of the
+    others. They assume independent Gaussian pixel noise described by the
+    variance plane.
+
     References
     ----------
     .. [1] Vereš, P., et al. "Improved Asteroid Astrometry and Photometry with
@@ -156,6 +162,33 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.keyTheta = schema.addField(name + "_angle", type="D", doc="Angle of trail from +x-axis.")
         self.keyFlux = schema.addField(name + "_flux", type="D", doc="Trailed source flux.", units="count")
         self.keyRChiSq = schema.addField(name + "_rChiSq", type="D", doc="Reduced chi-squared of fit")
+        self.keyChi2 = schema.addField(name + "_chi2", type="D", doc="Chi-squared of fit")
+        self.keyNpixels = schema.addField(name + "_npixels", type="I", doc="Number of pixels in the fit")
+        self.keyXCErr = schema.addField(
+            name + "_centroid_xErr", type="D", doc="Uncertainty of the trail centroid X coordinate.",
+            units="pixel")
+        self.keyYCErr = schema.addField(
+            name + "_centroid_yErr", type="D", doc="Uncertainty of the trail centroid Y coordinate.",
+            units="pixel")
+        self.keyXYCov = schema.addField(
+            name + "_centroid_x_y_Cov", type="D", doc="Covariance of the trail centroid X and Y coordinates.",
+            units="pixel^2")
+        self.keyLengthErr = schema.addField(name + "_lengthErr", type="D", doc="Uncertainty of length.",
+                                            units="pixel")
+        self.keyThetaErr = schema.addField(name + "_angleErr", type="D", doc="Uncertainty of angle.",
+                                           units="rad")
+        self.keyFluxErr = schema.addField(name + "_fluxErr", type="D", doc="Uncertainty of flux.",
+                                          units="count")
+        self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.",
+                                     units="deg")
+        self.keyDec = schema.addField(name + "_dec", type="D", doc="Trail centroid declination.", units="deg")
+        self.keyRaErr = schema.addField(name + "_raErr", type="D", units="deg",
+                                        doc="Trail centroid right ascension error, dRA*cos(Dec).")
+        self.keyDecErr = schema.addField(name + "_decErr", type="D", doc="Trail centroid declination error.",
+                                         units="deg")
+        self.keyRaDecCov = schema.addField(
+            name + "_ra_dec_Cov", type="D", units="deg^2",
+            doc="Covariance of the trail centroid right ascension (dRA*cos(Dec)) and declination.")
 
         flagDefs = FlagDefinitionList()
         self.FAILURE = flagDefs.addFailureFlag("No trailed-sources measured")
@@ -242,6 +275,9 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         x1_fit = xc_fit + a * np.cos(theta_fit)
         y1_fit = yc_fit + a * np.sin(theta_fit)
         rChiSq = results.fun / (model.numGoodPixels - 5)
+        params = [xc_fit, yc_fit, flux_fit, length_fit, theta_fit]
+        cov = _invertFisher(np.array(model.computeFisherMatrix(params)))
+        xcErr, ycErr, fluxErr, lengthErr, thetaErr = np.sqrt(np.diag(cov))
 
         # Set keys
         measRecord.set(self.keyXC, xc_fit)
@@ -254,6 +290,26 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         measRecord.set(self.keyLength, length_fit)
         measRecord.set(self.keyTheta, theta_fit)
         measRecord.set(self.keyRChiSq, rChiSq)
+        measRecord.set(self.keyChi2, results.fun)
+        measRecord.set(self.keyNpixels, model.numGoodPixels)
+        measRecord.set(self.keyXCErr, xcErr)
+        measRecord.set(self.keyYCErr, ycErr)
+        measRecord.set(self.keyXYCov, cov[0, 1])
+        measRecord.set(self.keyFluxErr, fluxErr)
+        measRecord.set(self.keyLengthErr, lengthErr)
+        measRecord.set(self.keyThetaErr, thetaErr)
+
+        wcs = exposure.getWcs()
+        if wcs is not None:
+            center = Point2D(xc_fit, yc_fit)
+            sky = wcs.pixelToSky(center)
+            jacobian = wcs.linearizePixelToSky(center, degrees).getLinear().getMatrix()
+            skyCov = jacobian @ cov[:2, :2] @ jacobian.T
+            measRecord.set(self.keyRa, sky.getRa().asDegrees())
+            measRecord.set(self.keyDec, sky.getDec().asDegrees())
+            measRecord.set(self.keyRaErr, np.sqrt(skyCov[0, 0]))
+            measRecord.set(self.keyDecErr, np.sqrt(skyCov[1, 1]))
+            measRecord.set(self.keyRaDecCov, skyCov[0, 1])
 
     def _isTrailShape(self, moments, psf):
         """Return whether second moments pass the shape cuts against the PSF.
@@ -290,3 +346,29 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             self.flagHandler.handleFailure(measRecord)
         else:
             self.flagHandler.handleFailure(measRecord, error.cpp)
+
+
+def _invertFisher(fisher):
+    """Return the covariance matrix from a Fisher matrix.
+
+    Parameters
+    ----------
+    fisher : `numpy.ndarray`
+        Fisher matrix.
+
+    Returns
+    -------
+    covariance : `numpy.ndarray`
+        Inverse of ``fisher``, or all NaN if it cannot be inverted or its
+        inverse has a variance that is not positive.
+    """
+    nan = np.full(fisher.shape, np.nan)
+    if not np.all(np.isfinite(fisher)):
+        return nan
+    try:
+        covariance = np.linalg.inv(fisher)
+    except np.linalg.LinAlgError:
+        return nan
+    if not np.all(np.isfinite(covariance)) or np.any(np.diag(covariance) <= 0):
+        return nan
+    return covariance
