@@ -27,7 +27,7 @@ import scipy.optimize as sciOpt
 from scipy.special import erf
 from math import sqrt
 
-from lsst.geom import Point2D, Point2I, arcseconds
+from lsst.geom import Point2D, Point2I, degrees
 from lsst.meas.base.pluginRegistry import register
 from lsst.meas.base import SingleFramePlugin, SingleFramePluginConfig
 from lsst.meas.base import FlagHandler, FlagDefinitionList
@@ -103,12 +103,13 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         super().__init__(config, name, schema, metadata, logName=logName)
 
         # Measurement Keys
-        self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.")
-        self.keyDec = schema.addField(name + "_dec", type="D", doc="Trail centroid declination.")
-        self.keyRaErr = schema.addField(name + "_raErr", type="D",
-                                        doc="Trail centroid right ascension error.", units="arcsec")
+        self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.",
+                                     units="deg")
+        self.keyDec = schema.addField(name + "_dec", type="D", doc="Trail centroid declination.", units="deg")
+        self.keyRaErr = schema.addField(name + "_raErr", type="D", units="deg",
+                                        doc="Trail centroid right ascension error, dRA*cos(Dec).")
         self.keyDecErr = schema.addField(name + "_decErr", type="D",
-                                         doc="Trail centroid declination error.", units="arcsec")
+                                         doc="Trail centroid declination error.", units="deg")
         self.keyX0 = schema.addField(name + "_x0", type="D", doc="Trail head X coordinate.", units="pixel")
         self.keyY0 = schema.addField(name + "_y0", type="D", doc="Trail head Y coordinate.", units="pixel")
         self.keyX1 = schema.addField(name + "_x1", type="D", doc="Trail tail X coordinate.", units="pixel")
@@ -264,7 +265,7 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
 
             # Error in RA and Dec
             wcs = exposure.getWcs()
-            jacobian = wcs.linearizePixelToSky(Point2D(xc, yc), arcseconds).getLinear().getMatrix()
+            jacobian = wcs.linearizePixelToSky(Point2D(xc, yc), degrees).getLinear().getMatrix()
             raErr = sqrt(jacobian[0, 0]**2 * xcErr2 + jacobian[0, 1]**2 * ycErr2)
             decErr = sqrt(jacobian[1, 0]**2 * xcErr2 + jacobian[1, 1]**2 * ycErr2)
 

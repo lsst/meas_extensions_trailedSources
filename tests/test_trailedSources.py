@@ -647,6 +647,17 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(np.array(getAxes(3.0, 3.0, 0.0)), np.sqrt([3.0, 3.0]), rtol=1e-12)
         self.assertEqual(getAxes(1.0, 1.0, 1.0), (np.sqrt(2.0), 0.0))
 
+    def testNaiveRaDecErrUnits(self):
+        """Test that the Naive RA/Dec errors are in degrees.
+        """
+        _, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        scale = exposure.getWcs().getPixelScale(lsst.geom.Point2D(70.0, 70.0)).asDegrees()
+        xErr = record["base_SdssCentroid_xErr"]
+        yErr = record["base_SdssCentroid_yErr"]
+        self.assertFloatsAlmostEqual(np.hypot(record["ext_trailedSources_Naive_raErr"],
+                                              record["ext_trailedSources_Naive_decErr"]),
+                                     scale*np.hypot(xErr, yErr), rtol=1e-3)
+
     def testNoNaiveFlags(self):
         """Test that the plugin sets its flags when the Naive measurement is
         missing.
