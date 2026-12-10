@@ -388,6 +388,60 @@ class TrailedEdgeSourcesOffImageTest(AlgorithmTestCase, lsst.utils.tests.TestCas
         self.assertEqual(record.get("ext_trailedSources_Naive_algorithmKey"), 1)
 
 
+class CheckTrailEdgeFlagDirectTest(AlgorithmTestCase, lsst.utils.tests.TestCase):
+    """Verify that check_trail sets flag_edge when only one endpoint has
+    a completely clean mask (mask==0) and the other has the EDGE bit set.
+    """
+
+    def setUp(self):
+        self.center = Point2D(50.1, 49.8)
+        self.bbox = Box2I(Point2I(0, 0), Extent2I(200, 200))
+        self.dataset = TrailedTestDataset(self.bbox)
+        self.trail = TrailedEdgeSource(100000.0, 10, 0, 100, 100)
+        self.dataset.addTrailedSource(self.trail, edge=False)
+
+    def _makePluginAndRecord(self):
+        task = TrailedTaskSetup.makeTrailedSourceMeasurementTask(
+            self,
+            plugin="ext_trailedSources_Naive",
+            dependencies=("base_SdssCentroid", "base_SdssShape"),
+        )
+        exposure, catalog = self.dataset.realize(5.0, task.schema, randomSeed=0)
+        plugin = task.plugins['ext_trailedSources_Naive']
+        return plugin, exposure, catalog[0]
+
+    def testEdgeFlagOneCleanEndpoint(self):
+        """flag_edge must be set when one endpoint has mask=0 and the other
+        has the EDGE bit."""
+        plugin, exposure, record = self._makePluginAndRecord()
+
+        clean = Point2I(100, 100)
+        edge = Point2I(150, 100)
+        exposure.mask[clean] = 0
+        exposure.mask[edge] = exposure.mask.getPlaneBitMask('EDGE')
+
+        plugin.check_trail(record, exposure,
+                           float(clean.x), float(clean.y),
+                           float(edge.x), float(edge.y), 50.0)
+
+        self.assertTrue(record.get("ext_trailedSources_Naive_flag_edge"))
+
+    def testNoEdgeFlagBothClean(self):
+        """flag_edge must NOT be set when both endpoints have mask=0."""
+        plugin, exposure, record = self._makePluginAndRecord()
+
+        p0 = Point2I(80, 100)
+        p1 = Point2I(120, 100)
+        exposure.mask[p0] = 0
+        exposure.mask[p1] = 0
+
+        plugin.check_trail(record, exposure,
+                           float(p0.x), float(p0.y),
+                           float(p1.x), float(p1.y), 40.0)
+
+        self.assertFalse(record.get("ext_trailedSources_Naive_flag_edge"))
+
+
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass
 

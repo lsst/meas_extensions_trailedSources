@@ -366,8 +366,8 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
                 # check any that have a nan.
                 for (x_val, y_val) in zip(x_coords, y_coords):
                     if x_val is not np.nan and y_val is not np.nan:
-                        if exposure.mask[Point2I(int(x_val),
-                                                 int(y_val))] & exposure.mask.getPlaneBitMask('EDGE') != 0:
+                        if (exposure.mask[Point2I(int(x_val),
+                                                  int(y_val))] & exposure.mask.getPlaneBitMask('EDGE')) != 0:
                             self.flagHandler.setValue(measRecord, self.EDGE.number, True)
         # Check whether trail extends off the edge of the exposure. Allows nans
         # as their location
@@ -376,14 +376,10 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
             self.flagHandler.setValue(measRecord, self.EDGE.number, True)
             self.flagHandler.setValue(measRecord, self.OFFIMAGE.number, True)
         else:
-            # Check whether the beginning or end point of the trail has the
-            # edge flag set. The end points are not whole pixel values, so
-            # the pixel value must be rounded.
-            if exposure.mask[Point2I(int(x0), int(y0))] and exposure.mask[Point2I(int(x1), int(y1))]:
-                if ((exposure.mask[Point2I(int(x0), int(y0))] & exposure.mask.getPlaneBitMask('EDGE') != 0)
-                        or (exposure.mask[Point2I(int(x1), int(y1))]
-                            & exposure.mask.getPlaneBitMask('EDGE') != 0)):
-                    self.flagHandler.setValue(measRecord, self.EDGE.number, True)
+            edgeBitmask = exposure.mask.getPlaneBitMask('EDGE')
+            if ((exposure.mask[Point2I(int(x0), int(y0))] & edgeBitmask) != 0
+                    or (exposure.mask[Point2I(int(x1), int(y1))] & edgeBitmask) != 0):
+                self.flagHandler.setValue(measRecord, self.EDGE.number, True)
 
         psfShape = exposure.psf.computeShape(exposure.getBBox().getCenter())
         psfRadius = psfShape.getDeterminantRadius()
