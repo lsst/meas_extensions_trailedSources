@@ -369,7 +369,7 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         # These measurements should perform at least as well as NaivePlugin
         length = record.get("ext_trailedSources_Veres_length")
         theta = record.get("ext_trailedSources_Veres_angle")
-        flux = record.get("ext_trailedSources_Veres_flux")
+        flux = record.get("ext_trailedSources_Veres_instFlux")
         self.assertFloatsAlmostEqual(length, self.trail.length, atol=None, rtol=0.1)
         self.assertFloatsAlmostEqual(theta % np.pi, self.trail.angle % np.pi,
                                      atol=np.arctan(1/length), rtol=None)
@@ -535,7 +535,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         record["ext_trailedSources_Naive_flux"] = 0.8*trail.instFlux
         plugin.measure(record, exposure)
         self.assertFalse(record["ext_trailedSources_Veres_flag"])
-        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_instFlux"], trail.instFlux, rtol=0.01)
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
 
     def testModelMasking(self):
@@ -581,7 +581,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFalse(record["ext_trailedSources_Naive_flag"])
         self.assertFalse(record["ext_trailedSources_Veres_flag"])
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Naive_flux"], trail.instFlux, rtol=0.01)
-        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_instFlux"], trail.instFlux, rtol=0.01)
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
         self.assertGreater(record["ext_trailedSources_Veres_rChiSq"], 0.8)
         self.assertLess(record["ext_trailedSources_Veres_rChiSq"], 1.3)
@@ -696,7 +696,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
             dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
         config.slots.shape = "base_SdssShape"
         task = self.makeSingleFrameMeasurementTask(config=config)
-        names = ["centroid_x", "flux", "length", "angle"]
+        names = ["centroid_x", "instFlux", "length", "angle"]
         values = {name: [] for name in names}
         errors = {name: [] for name in names}
         for seed in range(150):
@@ -708,7 +708,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
             for name in names:
                 values[name].append(record[f"ext_trailedSources_Veres_{name}"])
                 errors[name].append(record[f"ext_trailedSources_Veres_{name}Err"])
-        self.assertGreater(len(values["flux"]), 100)
+        self.assertGreater(len(values["instFlux"]), 100)
         for name in names:
             ratio = np.std(values[name])/np.median(errors[name])
             self.assertGreater(ratio, 0.75, msg=name)

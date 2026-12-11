@@ -130,6 +130,13 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     chi-squared minimization. The model is linear in flux, so the flux is
     solved for at each step and only the other parameters are fit.
 
+    The model PSF is a Gaussian with the trace radius of the image PSF, so
+    the flux misses the PSF wings, like ``base_GaussianFlux`` on a point
+    source. Apply aperture corrections with `lsst.meas.base.ApplyApCorrTask`,
+    with ``base_GaussianFlux`` as the proxy for this plugin. That correction
+    is exact for short trails and over-corrects long trails by a few percent,
+    because across a trail only one dimension of the PSF wings is missed.
+
     A source is fit only if its footprint has no negative peak. The shape cuts
     compare the major and minor axes of second moments to those of the PSF at
     its average position: the source must be more elongated than the PSF
@@ -182,7 +189,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.keyY1 = schema.addField(name + "_y1", type="D", doc="Trail tail Y coordinate.", units="pixel")
         self.keyLength = schema.addField(name + "_length", type="D", doc="Length of trail.", units="pixel")
         self.keyTheta = schema.addField(name + "_angle", type="D", doc="Angle of trail from +x-axis.")
-        self.keyFlux = schema.addField(name + "_flux", type="D", doc="Trailed source flux.", units="count")
+        self.keyFlux = schema.addField(name + "_instFlux", type="D", doc="Trailed source flux.",
+                                       units="count")
         self.keyRChiSq = schema.addField(name + "_rChiSq", type="D", doc="Reduced chi-squared of fit")
         self.keyChi2 = schema.addField(name + "_chi2", type="D", doc="Chi-squared of fit")
         self.keyNpixels = schema.addField(name + "_npixels", type="I", doc="Number of pixels in the fit")
@@ -199,7 +207,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                                             units="pixel")
         self.keyThetaErr = schema.addField(name + "_angleErr", type="D", doc="Uncertainty of angle.",
                                            units="rad")
-        self.keyFluxErr = schema.addField(name + "_fluxErr", type="D", doc="Uncertainty of flux.",
+        self.keyFluxErr = schema.addField(name + "_instFluxErr", type="D", doc="Uncertainty of flux.",
                                           units="count")
         self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.",
                                      units="deg")
