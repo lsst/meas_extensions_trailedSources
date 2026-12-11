@@ -52,6 +52,12 @@ class SingleFrameNaiveTrailConfig(SingleFramePluginConfig):
         default=["NO_DATA", "BAD"],
         doc="Mask planes of pixels to leave out of the model flux."
     )
+    skipFlags = lsst.pex.config.ListField(
+        dtype=str,
+        default=[],
+        doc="Flag fields of records not to measure, such as sky sources. Those records get "
+            "flag_excluded."
+    )
 
 
 @register("ext_trailedSources_Naive")
@@ -149,7 +155,9 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         self.SHAPE = flagDefs.add("flag_shape", "Shape flag is set, trail length not calculated")
         self.SAFE_CENTROID = flagDefs.add("flag_centroid",
                                           "Centroid flag is set, trail length not calculated")
+        self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not measured")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
+        self.skipKeys = [schema.find(flag).key for flag in config.skipFlags]
 
         self.log = logging.getLogger(self.logName)
 
@@ -167,6 +175,10 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         --------
         lsst.meas.base.SingleFramePlugin.measure
         """
+        if any(measRecord.get(key) for key in self.skipKeys):
+            self.flagHandler.setValue(measRecord, self.EXCLUDED.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            return
         self.flagHandler.setValue(measRecord, self.FAILURE.number, False)
         use_sdss_shape = True
         if measRecord['base_SdssShape_flag']:
