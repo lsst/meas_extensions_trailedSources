@@ -33,7 +33,8 @@ from lsst.meas.base import FlagHandler, FlagDefinitionList, SafeCentroidExtracto
 
 from ._trailedSources import VeresModel
 from .NaivePlugin import SingleFrameNaiveTrailPlugin
-from .utils import getMeasurementCutout, getBadMaskBits, getAxes
+from .utils import (getMeasurementCutout, getBadMaskBits, getAxes, getTrailMoments,
+                    getFootprintShapeFit, getEndPointFlags)
 
 __all__ = ("SingleFrameVeresTrailConfig", "SingleFrameVeresTrailPlugin")
 
@@ -84,6 +85,14 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         dtype=bool,
         default=True,
     )
+    maxLengthErrRatio = Field(
+        doc="Reject fits whose length uncertainty is larger than this fraction of the length. "
+            "Fits with any non-finite uncertainty, or whose fitted model fails the shape cuts, are "
+            "always rejected. Rejected fits keep their values and get flag_rejected.",
+        dtype=float,
+        default=1.0,
+        check=lambda x: x > 0,
+    )
 
 
 @register("ext_trailedSources_Veres")
@@ -95,7 +104,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
 
     Parameters
     ----------
-    config: `SingleFrameNaiveTrailConfig`
+    config: `SingleFrameVeresTrailConfig`
         Plugin configuration.
     name: `str`
         Plugin name.
@@ -115,19 +124,26 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     chi-squared minimization. The model is linear in flux, so the flux is
     solved for at each step and only the other parameters are fit.
 
-    The fit starts from the Naive centroid, length, and angle. A source is fit
-    only if it has a Naive measurement, its footprint has no negative peak,
-    and it has the shape of a trail. The shape cuts compare
-    the major and minor axes of the adaptive moments the Naive measurement
-    used to those of the PSF at its average position: the source must be more
-    elongated than the PSF (``minEllipticityRatio``), longer
-    (``minMajorAxisRatio``), and about as wide (``minMinorAxisRatio``,
-    ``maxMinorAxisRatio``).
+    A source is fit only if its footprint has no negative peak. The shape cuts
+    compare the major and minor axes of second moments to those of the PSF at
+    its average position: the source must be more elongated than the PSF
+    (``minEllipticityRatio``), longer (``minMajorAxisRatio``), and about as
+    wide (``minMinorAxisRatio``, ``maxMinorAxisRatio``). A source with a Naive
+    measurement is fit only if the adaptive moments the Naive measurement used
+    pass the shape cuts, and the fit starts from the Naive centroid, length,
+    and angle. A source without one starts from the centroid and shape of its
+    footprint; see
+    `~lsst.meas.extensions.trailedSources.utils.getFootprintShapeFit`. The
+    ``initialFit`` field records which starting point was used.
 
     The uncertainties come from the inverse of the Fisher matrix of all five
     parameters at the fit, so each one includes the uncertainty of the
     others. They assume independent Gaussian pixel noise described by the
-    variance plane.
+    variance plane. A converged fit is rejected if it has a non-finite
+    uncertainty, a length uncertainty above ``maxLengthErrRatio`` times the
+    length, or if the moments of the fitted model fail the shape cuts. A
+    rejected fit keeps its values but gets ``flag_rejected`` and the general
+    failure flag.
 
     References
     ----------
@@ -189,16 +205,31 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.keyRaDecCov = schema.addField(
             name + "_ra_dec_Cov", type="D", units="deg^2",
             doc="Covariance of the trail centroid right ascension (dRA*cos(Dec)) and declination.")
+        self.keyInitialFit = schema.addField(
+            name + "_initialFit", type="I",
+            doc="Starting point of the fit: 0 = not fit, 1 = Naive measurement, 2 = footprint shape.")
+        self.keyAlgorithm = schema.addField(
+            name + "_algorithmKey", type="I",
+            doc="Last trail algorithm the source was evaluated with: 3 = this fit, otherwise the Naive "
+                "algorithmKey (1 or 2, or 0 if no trail algorithm ran).")
 
         flagDefs = FlagDefinitionList()
         self.FAILURE = flagDefs.addFailureFlag("No trailed-sources measured")
         self.NON_CONVERGE = flagDefs.add("flag_nonConvergence", "Optimizer did not converge")
-        self.NO_NAIVE = flagDefs.add("flag_noNaive", "Naive measurement contains NaNs")
+        self.NO_NAIVE = flagDefs.add("flag_noNaive", "Naive measurement contains NaNs; the fit starts "
+                                     "from the footprint shape")
         self.SKIPPED = flagDefs.add("flag_skipped", "The source shape fails a cut against the PSF shape "
                                     "(minEllipticityRatio, minMajorAxisRatio, minMinorAxisRatio, "
                                     "maxMinorAxisRatio); not fit")
         self.NEGATIVE_PEAK = flagDefs.add("flag_negativePeak", "The footprint has a negative peak "
                                           "(doSkipNegativePeaks); not fit")
+        self.REJECTED = flagDefs.add("flag_rejected", "The fit has a non-finite uncertainty, fails "
+                                     "maxLengthErrRatio, or its model fails the shape cuts; values are "
+                                     "kept but are not reliable")
+        self.EDGE = flagDefs.add("flag_edge", "A fitted end point is off the image or on an EDGE pixel")
+        self.OFF_IMAGE = flagDefs.add("flag_off_image", "A fitted end point is off the image")
+        self.ALGORITHM_FAILED = flagDefs.add("flag_algorithm", "The algorithm in algorithmKey failed, or "
+                                             "its result was rejected")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
 
         self.centroidExtractor = SafeCentroidExtractor(schema, name)
@@ -217,10 +248,15 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         --------
         lsst.meas.base.SingleFramePlugin.measure
         """
+        # Until a fit starts, the last trail algorithm is the Naive one.
+        measRecord.set(self.keyAlgorithm, measRecord.get("ext_trailedSources_Naive_algorithmKey"))
+        self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number,
+                                  measRecord.get("ext_trailedSources_Naive_flag"))
         # The fit measures its own centroid and only starts from the slot
         # centroid, so a flagged slot centroid does not flag this plugin.
         xc, yc = self.centroidExtractor(measRecord, self.flagHandler)
         self.flagHandler.setValue(measRecord, self.FAILURE.number, False)
+        measRecord.set(self.keyInitialFit, 0)
 
         # Look at measRecord for Naive measurements
         # ASSUMES NAIVE ALREADY RAN
@@ -232,26 +268,35 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             self.flagHandler.setValue(measRecord, self.NEGATIVE_PEAK.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             return
-        if not np.isfinite(flux) or not np.isfinite(length) or not np.isfinite(theta):
-            self.flagHandler.setValue(measRecord, self.NO_NAIVE.number, True)
-            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
-            return
-        # The moments the Naive measurement used.
-        if measRecord.get("ext_trailedSources_Naive_algorithmKey") == 1:
-            moments = [measRecord.get(f"base_SdssShape_{m}") for m in ("xx", "yy", "xy")]
+        hasNaive = np.isfinite(flux) and np.isfinite(length) and np.isfinite(theta)
+        if hasNaive:
+            # The moments the Naive measurement used.
+            if measRecord.get("ext_trailedSources_Naive_algorithmKey") == 1:
+                moments = [measRecord.get(f"base_SdssShape_{m}") for m in ("xx", "yy", "xy")]
+            else:
+                moments = measRecord.getShape().getParameterVector()
+            if not self._isTrailShape(moments, exposure.getPsf()):
+                self.flagHandler.setValue(measRecord, self.SKIPPED.number, True)
+                self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+                return
         else:
-            moments = measRecord.getShape().getParameterVector()
-        if not self._isTrailShape(moments, exposure.getPsf()):
-            self.flagHandler.setValue(measRecord, self.SKIPPED.number, True)
-            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
-            return
+            self.flagHandler.setValue(measRecord, self.NO_NAIVE.number, True)
 
         cutout = getMeasurementCutout(measRecord, exposure)
         model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
+        if hasNaive:
+            params = np.array([xc, yc, length, theta])
+            measRecord.set(self.keyInitialFit, 1)
+        else:
+            params = np.array(getFootprintShapeFit(footprint, model.sigma))
+            measRecord.set(self.keyInitialFit, 2)
+        # The fit counts as failed until it is accepted, so that an exception
+        # from here on leaves flag_algorithm set.
+        measRecord.set(self.keyAlgorithm, 3)
+        self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number, True)
 
         # Do optimization with scipy. The flux is solved for at each step, so
         # only the centroid, length, and angle are fit.
-        params = np.array([xc, yc, length, theta])
         results = sciOpt.minimize(
             lambda p: model.computeProfiledChiSq(p)[:2], params, method=self.config.optimizerMethod,
             jac=True)
@@ -310,6 +355,19 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             measRecord.set(self.keyRaErr, np.sqrt(skyCov[0, 0]))
             measRecord.set(self.keyDecErr, np.sqrt(skyCov[1, 1]))
             measRecord.set(self.keyRaDecCov, skyCov[0, 1])
+
+        edge, offImage = getEndPointFlags(exposure, x0_fit, y0_fit, x1_fit, y1_fit)
+        self.flagHandler.setValue(measRecord, self.EDGE.number, edge)
+        self.flagHandler.setValue(measRecord, self.OFF_IMAGE.number, offImage)
+
+        errors = [xcErr, ycErr, fluxErr, lengthErr, thetaErr]
+        modelMoments = getTrailMoments(length_fit, theta_fit, model.sigma)
+        if (not np.all(np.isfinite(errors)) or lengthErr > self.config.maxLengthErrRatio*length_fit
+                or not self._isTrailShape(modelMoments, exposure.getPsf())):
+            self.flagHandler.setValue(measRecord, self.REJECTED.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+        else:
+            self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number, False)
 
     def _isTrailShape(self, moments, psf):
         """Return whether second moments pass the shape cuts against the PSF.
