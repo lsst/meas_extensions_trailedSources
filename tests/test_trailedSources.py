@@ -769,8 +769,7 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 0)
 
     def testRejectedModelShape(self):
-        """Test that a fit whose model fails the shape cuts is rejected but
-        keeps its values.
+        """Test that a fit whose model fails the shape cuts is rejected.
         """
         # The model of a 10 pixel trail on a round PSF with sigma 2 pixels
         # has a major axis of 3.51 pixels, below 2 times the PSF major axis.
@@ -863,15 +862,34 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
             self.makeSingleFrameMeasurementTask(config=config, schema=TrailedTestDataset.makeMinimalSchema())
 
     def testRejectedLengthErr(self):
-        """Test that a fit with a large length uncertainty is rejected but
-        keeps its values.
+        """Test that a fit with a large length uncertainty is rejected, and
+        that its values are cleared only if doClearRejectedFits is set.
         """
-        _, record, _ = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0),
-                                      maxLengthErrRatio=1e-6)
+        trail = TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0)
+        _, record, _ = self._runVeres(trail, maxLengthErrRatio=1e-6)
         self.assertTrue(record["ext_trailedSources_Veres_flag"])
         self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
         self.assertFalse(record["ext_trailedSources_Veres_flag_nonConvergence"])
+        for field in ("length", "instFlux", "centroid_x", "ra", "lengthErr", "chi2"):
+            self.assertTrue(np.isnan(record[f"ext_trailedSources_Veres_{field}"]), msg=field)
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], 0)
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, maxLengthErrRatio=1e-6, doClearRejectedFits=False)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+        self.assertGreater(record["ext_trailedSources_Veres_npixels"], 0)
+
+    def testFailClearsValues(self):
+        """Test that a fit that raises leaves no values.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(np.isfinite(record["ext_trailedSources_Veres_length"]))
+        plugin.fail(record)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(np.isnan(record["ext_trailedSources_Veres_length"]))
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], 0)
 
     def testRejectedNonFiniteErrors(self):
         """Test that a fit whose Fisher matrix cannot be inverted is

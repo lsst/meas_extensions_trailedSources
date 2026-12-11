@@ -94,10 +94,16 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
     maxLengthErrRatio = Field(
         doc="Reject fits whose length uncertainty is larger than this fraction of the length. "
             "Fits with any non-finite uncertainty, or whose fitted model fails the shape cuts, are "
-            "always rejected. Rejected fits keep their values and get flag_rejected.",
+            "always rejected. Rejected fits get flag_rejected.",
         dtype=float,
         default=1.0,
         check=lambda x: x > 0,
+    )
+    doClearRejectedFits = Field(
+        doc="Clear the measured values of fits that are rejected or raise, so that only accepted fits "
+            "have values. Set to False to keep them for inspection.",
+        dtype=bool,
+        default=True,
     )
 
 
@@ -155,8 +161,10 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     variance plane. A converged fit is rejected if it has a non-finite
     uncertainty, a length uncertainty above ``maxLengthErrRatio`` times the
     length, or if the moments of the fitted model fail the shape cuts. A
-    rejected fit keeps its values but gets ``flag_rejected`` and the general
-    failure flag.
+    rejected fit gets ``flag_rejected`` and the general failure flag. With
+    ``doClearRejectedFits`` (the default), every measured value of a fit that
+    is not accepted is cleared: the floating-point fields are NaN, ``npixels``
+    is 0, and the end-point flags are not set.
 
     References
     ----------
@@ -239,14 +247,16 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                                           "(doSkipNegativePeaks); not fit")
         self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not fit")
         self.REJECTED = flagDefs.add("flag_rejected", "The fit has a non-finite uncertainty, fails "
-                                     "maxLengthErrRatio, or its model fails the shape cuts; values are "
-                                     "kept but are not reliable")
+                                     "maxLengthErrRatio, or its model fails the shape cuts")
         self.EDGE = flagDefs.add("flag_edge", "A fitted end point is off the image or on an EDGE pixel")
         self.OFF_IMAGE = flagDefs.add("flag_off_image", "A fitted end point is off the image")
         self.ALGORITHM_FAILED = flagDefs.add("flag_algorithm", "The algorithm in algorithmKey failed, or "
                                              "its result was rejected")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
         self.skipKeys = [schema.find(flag).key for flag in config.skipFlags]
+        # Every floating-point field of this plugin is a measured value.
+        self.valueKeys = [item.key for item in schema.extract(name + "_*").values()
+                          if item.field.getTypeString() == "D"]
 
         self.centroidExtractor = SafeCentroidExtractor(schema, name)
 
@@ -325,6 +335,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         if not results.success:
             self.flagHandler.setValue(measRecord, self.NON_CONVERGE.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            self._clearValues(measRecord)
             return
 
         # Calculate end points and reduced chi-squared. The model is unchanged
@@ -386,8 +397,25 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                 or not self._isTrailShape(modelMoments, exposure.getPsf())):
             self.flagHandler.setValue(measRecord, self.REJECTED.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            if self.config.doClearRejectedFits:
+                self._clearValues(measRecord)
         else:
             self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number, False)
+
+    def _clearValues(self, measRecord):
+        """Clear the measured values of a fit.
+
+        Parameters
+        ----------
+        measRecord : `lsst.afw.table.SourceRecord`
+            Record whose values are set to NaN, with ``npixels`` 0 and the
+            end-point flags not set.
+        """
+        for key in self.valueKeys:
+            measRecord.set(key, np.nan)
+        measRecord.set(self.keyNpixels, 0)
+        self.flagHandler.setValue(measRecord, self.EDGE.number, False)
+        self.flagHandler.setValue(measRecord, self.OFF_IMAGE.number, False)
 
     def _isTrailShape(self, moments, psf):
         """Return whether second moments pass the shape cuts against the PSF.
@@ -420,6 +448,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         --------
         lsst.meas.base.SingleFramePlugin.fail
         """
+        if self.config.doClearRejectedFits:
+            self._clearValues(measRecord)
         if error is None:
             self.flagHandler.handleFailure(measRecord)
         else:
