@@ -831,6 +831,37 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertTrue(record["ext_trailedSources_Veres_flag_nonConvergence"])
         self.assertFalse(record["ext_trailedSources_Veres_flag_noNaive"])
 
+    def testSkipFlags(self):
+        """Test that records with a skipFlags flag set are not measured by
+        either plugin.
+        """
+        self.dataset.addTrailedSource(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        schema = TrailedTestDataset.makeMinimalSchema()
+        schema.addField("sky_source", type="Flag", doc="Sky source.")
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        config.plugins["ext_trailedSources_Naive"].skipFlags = ["sky_source"]
+        config.plugins["ext_trailedSources_Veres"].skipFlags = ["sky_source"]
+        task = self.makeSingleFrameMeasurementTask(config=config, schema=schema)
+        exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
+        catalog[0]["sky_source"] = True
+        task.run(catalog, exposure)
+        record = catalog[0]
+        for name in ("Naive", "Veres"):
+            self.assertTrue(record[f"ext_trailedSources_{name}_flag"])
+            self.assertTrue(record[f"ext_trailedSources_{name}_flag_excluded"])
+            self.assertTrue(np.isnan(record[f"ext_trailedSources_{name}_length"]))
+        self.assertEqual(record["ext_trailedSources_Naive_algorithmKey"], 0)
+        self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 0)
+        self.assertEqual(record["ext_trailedSources_Veres_algorithmKey"], 0)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_algorithm"])
+
+        config.plugins["ext_trailedSources_Veres"].skipFlags = ["not_a_field"]
+        with self.assertRaises(LookupError):
+            self.makeSingleFrameMeasurementTask(config=config, schema=TrailedTestDataset.makeMinimalSchema())
+
     def testRejectedLengthErr(self):
         """Test that a fit with a large length uncertainty is rejected but
         keeps its values.

@@ -85,6 +85,12 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         dtype=bool,
         default=True,
     )
+    skipFlags = ListField(
+        doc="Flag fields of records not to measure, such as sky sources. Those records get "
+            "flag_excluded.",
+        dtype=str,
+        default=[],
+    )
     maxLengthErrRatio = Field(
         doc="Reject fits whose length uncertainty is larger than this fraction of the length. "
             "Fits with any non-finite uncertainty, or whose fitted model fails the shape cuts, are "
@@ -223,6 +229,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                                     "maxMinorAxisRatio); not fit")
         self.NEGATIVE_PEAK = flagDefs.add("flag_negativePeak", "The footprint has a negative peak "
                                           "(doSkipNegativePeaks); not fit")
+        self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not fit")
         self.REJECTED = flagDefs.add("flag_rejected", "The fit has a non-finite uncertainty, fails "
                                      "maxLengthErrRatio, or its model fails the shape cuts; values are "
                                      "kept but are not reliable")
@@ -231,6 +238,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.ALGORITHM_FAILED = flagDefs.add("flag_algorithm", "The algorithm in algorithmKey failed, or "
                                              "its result was rejected")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
+        self.skipKeys = [schema.find(flag).key for flag in config.skipFlags]
 
         self.centroidExtractor = SafeCentroidExtractor(schema, name)
 
@@ -252,6 +260,10 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         measRecord.set(self.keyAlgorithm, measRecord.get("ext_trailedSources_Naive_algorithmKey"))
         self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number,
                                   measRecord.get("ext_trailedSources_Naive_flag"))
+        if any(measRecord.get(key) for key in self.skipKeys):
+            self.flagHandler.setValue(measRecord, self.EXCLUDED.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            return
         # The fit measures its own centroid and only starts from the slot
         # centroid, so a flagged slot centroid does not flag this plugin.
         xc, yc = self.centroidExtractor(measRecord, self.flagHandler)
