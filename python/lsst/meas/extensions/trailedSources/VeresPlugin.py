@@ -99,6 +99,13 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         default=1.0,
         check=lambda x: x > 0,
     )
+    minFluxSignalToNoise = Field(
+        doc="Reject fits whose flux divided by its uncertainty is not above this value. Rejected fits get "
+            "flag_rejected.",
+        dtype=float,
+        default=10.0,
+        check=lambda x: x >= 0,
+    )
     doClearRejectedFits = Field(
         doc="Clear the measured values of fits that are rejected or raise, so that only accepted fits "
             "have values. Set to False to keep them for inspection.",
@@ -160,7 +167,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     others. They assume independent Gaussian pixel noise described by the
     variance plane. A converged fit is rejected if it has a non-finite
     uncertainty, a length uncertainty above ``maxLengthErrRatio`` times the
-    length, or if the moments of the fitted model fail the shape cuts. A
+    length, a flux signal-to-noise ratio of ``minFluxSignalToNoise`` or less,
+    or if the moments of the fitted model fail the shape cuts. A
     rejected fit gets ``flag_rejected`` and the general failure flag. With
     ``doClearRejectedFits`` (the default), every measured value of a fit that
     is not accepted is cleared: the floating-point fields are NaN, ``npixels``
@@ -247,7 +255,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                                           "(doSkipNegativePeaks); not fit")
         self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not fit")
         self.REJECTED = flagDefs.add("flag_rejected", "The fit has a non-finite uncertainty, fails "
-                                     "maxLengthErrRatio, or its model fails the shape cuts")
+                                     "maxLengthErrRatio or minFluxSignalToNoise, or its model fails the "
+                                     "shape cuts")
         self.EDGE = flagDefs.add("flag_edge", "A fitted end point is off the image or on an EDGE pixel")
         self.OFF_IMAGE = flagDefs.add("flag_off_image", "A fitted end point is off the image")
         self.ALGORITHM_FAILED = flagDefs.add("flag_algorithm", "The algorithm in algorithmKey failed, or "
@@ -394,6 +403,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         errors = [xcErr, ycErr, fluxErr, lengthErr, thetaErr]
         modelMoments = getTrailMoments(length_fit, theta_fit, model.sigma)
         if (not np.all(np.isfinite(errors)) or lengthErr > self.config.maxLengthErrRatio*length_fit
+                or flux_fit <= self.config.minFluxSignalToNoise*fluxErr
                 or not self._isTrailShape(modelMoments, exposure.getPsf())):
             self.flagHandler.setValue(measRecord, self.REJECTED.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
