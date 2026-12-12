@@ -27,14 +27,14 @@ import scipy.optimize as sciOpt
 from scipy.special import erf
 from math import sqrt
 
-from lsst.geom import Point2D, Point2I, arcseconds
+from lsst.geom import Point2D, Point2I, degrees
 from lsst.meas.base.pluginRegistry import register
 from lsst.meas.base import SingleFramePlugin, SingleFramePluginConfig
 from lsst.meas.base import FlagHandler, FlagDefinitionList
 import lsst.pex.config
 
 from ._trailedSources import VeresModel
-from .utils import getMeasurementCutout
+from .utils import getMeasurementCutout, getBadMaskBits
 
 __all__ = ("SingleFrameNaiveTrailConfig", "SingleFrameNaiveTrailPlugin")
 
@@ -46,6 +46,17 @@ class SingleFrameNaiveTrailConfig(SingleFramePluginConfig):
         dtype=float,
         default=1e10,
         doc="Maximum calculated model flux before falling back on aperture flux."
+    )
+    badMaskPlanes = lsst.pex.config.ListField(
+        dtype=str,
+        default=["NO_DATA", "BAD"],
+        doc="Mask planes of pixels to leave out of the model flux."
+    )
+    skipFlags = lsst.pex.config.ListField(
+        dtype=str,
+        default=[],
+        doc="Flag fields of records not to measure, such as sky sources. Those records get "
+            "flag_excluded."
     )
 
 
@@ -98,12 +109,13 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         super().__init__(config, name, schema, metadata, logName=logName)
 
         # Measurement Keys
-        self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.")
-        self.keyDec = schema.addField(name + "_dec", type="D", doc="Trail centroid declination.")
-        self.keyRaErr = schema.addField(name + "_raErr", type="D",
-                                        doc="Trail centroid right ascension error.", units="arcsec")
+        self.keyRa = schema.addField(name + "_ra", type="D", doc="Trail centroid right ascension.",
+                                     units="deg")
+        self.keyDec = schema.addField(name + "_dec", type="D", doc="Trail centroid declination.", units="deg")
+        self.keyRaErr = schema.addField(name + "_raErr", type="D", units="deg",
+                                        doc="Trail centroid right ascension error, dRA*cos(Dec).")
         self.keyDecErr = schema.addField(name + "_decErr", type="D",
-                                         doc="Trail centroid declination error.", units="arcsec")
+                                         doc="Trail centroid declination error.", units="deg")
         self.keyX0 = schema.addField(name + "_x0", type="D", doc="Trail head X coordinate.", units="pixel")
         self.keyY0 = schema.addField(name + "_y0", type="D", doc="Trail head Y coordinate.", units="pixel")
         self.keyX1 = schema.addField(name + "_x1", type="D", doc="Trail tail X coordinate.", units="pixel")
@@ -143,7 +155,9 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         self.SHAPE = flagDefs.add("flag_shape", "Shape flag is set, trail length not calculated")
         self.SAFE_CENTROID = flagDefs.add("flag_centroid",
                                           "Centroid flag is set, trail length not calculated")
+        self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not measured")
         self.flagHandler = FlagHandler.addFields(schema, name, flagDefs)
+        self.skipKeys = [schema.find(flag).key for flag in config.skipFlags]
 
         self.log = logging.getLogger(self.logName)
 
@@ -161,6 +175,10 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
         --------
         lsst.meas.base.SingleFramePlugin.measure
         """
+        if any(measRecord.get(key) for key in self.skipKeys):
+            self.flagHandler.setValue(measRecord, self.EXCLUDED.number, True)
+            self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
+            return
         self.flagHandler.setValue(measRecord, self.FAILURE.number, False)
         use_sdss_shape = True
         if measRecord['base_SdssShape_flag']:
@@ -229,7 +247,7 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
 
         # Compute flux assuming fixed parameters for VeresModel
         params = np.array([xc, yc, 1.0, length, theta])  # Flux = 1.0
-        model = VeresModel(cutout)
+        model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
         flux, gradFlux = model.computeFluxWithGradient(params)
 
         # Fall back to aperture flux
@@ -259,7 +277,7 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
 
             # Error in RA and Dec
             wcs = exposure.getWcs()
-            jacobian = wcs.linearizePixelToSky(Point2D(xc, yc), arcseconds).getLinear().getMatrix()
+            jacobian = wcs.linearizePixelToSky(Point2D(xc, yc), degrees).getLinear().getMatrix()
             raErr = sqrt(jacobian[0, 0]**2 * xcErr2 + jacobian[0, 1]**2 * ycErr2)
             decErr = sqrt(jacobian[1, 0]**2 * xcErr2 + jacobian[1, 1]**2 * ycErr2)
 
@@ -366,8 +384,8 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
                 # check any that have a nan.
                 for (x_val, y_val) in zip(x_coords, y_coords):
                     if x_val is not np.nan and y_val is not np.nan:
-                        if exposure.mask[Point2I(int(x_val),
-                                                 int(y_val))] & exposure.mask.getPlaneBitMask('EDGE') != 0:
+                        if (exposure.mask[Point2I(int(x_val),
+                                                  int(y_val))] & exposure.mask.getPlaneBitMask('EDGE')) != 0:
                             self.flagHandler.setValue(measRecord, self.EDGE.number, True)
         # Check whether trail extends off the edge of the exposure. Allows nans
         # as their location
@@ -376,14 +394,10 @@ class SingleFrameNaiveTrailPlugin(SingleFramePlugin):
             self.flagHandler.setValue(measRecord, self.EDGE.number, True)
             self.flagHandler.setValue(measRecord, self.OFFIMAGE.number, True)
         else:
-            # Check whether the beginning or end point of the trail has the
-            # edge flag set. The end points are not whole pixel values, so
-            # the pixel value must be rounded.
-            if exposure.mask[Point2I(int(x0), int(y0))] and exposure.mask[Point2I(int(x1), int(y1))]:
-                if ((exposure.mask[Point2I(int(x0), int(y0))] & exposure.mask.getPlaneBitMask('EDGE') != 0)
-                        or (exposure.mask[Point2I(int(x1), int(y1))]
-                            & exposure.mask.getPlaneBitMask('EDGE') != 0)):
-                    self.flagHandler.setValue(measRecord, self.EDGE.number, True)
+            edgeBitmask = exposure.mask.getPlaneBitMask('EDGE')
+            if ((exposure.mask[Point2I(int(x0), int(y0))] & edgeBitmask) != 0
+                    or (exposure.mask[Point2I(int(x1), int(y1))] & edgeBitmask) != 0):
+                self.flagHandler.setValue(measRecord, self.EDGE.number, True)
 
         psfShape = exposure.psf.computeShape(exposure.getBBox().getCenter())
         psfRadius = psfShape.getDeterminantRadius()

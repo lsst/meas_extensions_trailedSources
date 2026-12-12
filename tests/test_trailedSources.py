@@ -22,15 +22,21 @@
 #
 
 import numpy as np
+import scipy.optimize
+from scipy.special import erf
 import unittest
+import unittest.mock
 import lsst.utils.tests
 import lsst.meas.extensions.trailedSources
 from scipy.optimize import check_grad
+import lsst.afw.detection as afwDetection
+import lsst.afw.geom as afwGeom
 import lsst.afw.table as afwTable
 from lsst.meas.base.tests import AlgorithmTestCase
 from lsst.meas.extensions.trailedSources import SingleFrameNaiveTrailPlugin
 from lsst.meas.extensions.trailedSources import VeresModel
-from lsst.meas.extensions.trailedSources.utils import getMeasurementCutout
+from lsst.meas.extensions.trailedSources.utils import (getMeasurementCutout, getAxes, getEndPointFlags,
+                                                       getFootprintShapeFit, getTrailMoments)
 from lsst.utils.tests import classParameters
 try:
     import lsst.meas.extensions.shapeHSM  # noqa: F401
@@ -342,14 +348,15 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         compare the measured parameters to the true values.
         """
 
-        # Set up and run Veres measurement.
-        task = self.makeTrailedSourceMeasurementTask(
+        # Set up and run Veres measurement. Fit the short trails too, which
+        # the shape cuts would skip.
+        config = self.makeSingleFrameMeasurementConfig(
             plugin="ext_trailedSources_Veres",
-            dependencies=(
-                "base_SdssCentroid",
-                "base_SdssShape",
-                "ext_trailedSources_Naive")
-        )
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        config.plugins["ext_trailedSources_Veres"].minEllipticityRatio = 0.0
+        config.plugins["ext_trailedSources_Veres"].minMajorAxisRatio = 0.0
+        task = self.makeSingleFrameMeasurementTask(config=config)
         exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
         task.run(catalog, exposure)
         record = catalog[0]
@@ -362,7 +369,7 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         # These measurements should perform at least as well as NaivePlugin
         length = record.get("ext_trailedSources_Veres_length")
         theta = record.get("ext_trailedSources_Veres_angle")
-        flux = record.get("ext_trailedSources_Veres_flux")
+        flux = record.get("ext_trailedSources_Veres_instFlux")
         self.assertFloatsAlmostEqual(length, self.trail.length, atol=None, rtol=0.1)
         self.assertFloatsAlmostEqual(theta % np.pi, self.trail.angle % np.pi,
                                      atol=np.arctan(1/length), rtol=None)
@@ -439,6 +446,569 @@ class TrailedSourcesTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         diff = (angleErrMean - angleStd) / angleErrMean
         self.assertGreater(diff, -0.1)
         self.assertLess(diff, 0.6)
+
+
+class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
+    """Tests of the Veres model and plugin outside the parameterized cases.
+    """
+
+    def setUp(self):
+        self.bbox = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), lsst.geom.Extent2I(140, 140))
+        self.dataset = TrailedTestDataset(self.bbox)
+
+    def _runVeres(self, trail, **veresConfig):
+        """Run the Naive and Veres plugins on one trailed source, with
+        optional Veres config overrides.
+        """
+        self.dataset.addTrailedSource(trail)
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        for key, value in veresConfig.items():
+            setattr(config.plugins["ext_trailedSources_Veres"], key, value)
+        task = self.makeSingleFrameMeasurementTask(config=config)
+        exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
+        task.run(catalog, exposure)
+        self.plugins = task.plugins
+        return task.plugins["ext_trailedSources_Veres"], catalog[0], exposure
+
+    def testLongTrailGradient(self):
+        """Test that the model gradient stays finite and accurate for a trail
+        much longer than the PSF, and that a fit initialized away from the
+        truth recovers the length.
+        """
+        trail = TrailedSource(100000.0, 80.0, 0.3, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+
+        params = np.array([trail.center.x, trail.center.y, trail.instFlux, trail.length, trail.angle])
+        gradient = model.gradient(params)
+        self.assertTrue(np.all(np.isfinite(gradient)))
+        h = 1e-4
+        gradNum = np.array([(model(params + h*step) - model(params - h*step))/(2*h)
+                            for step in np.identity(len(params))])
+        self.assertFloatsAlmostEqual(gradient, gradNum, rtol=None,
+                                     atol=1e-4*np.max(np.abs(gradNum)))
+
+        start = params * np.array([1.0, 1.0, 0.9, 0.8, 1.0]) + np.array([0.5, -0.5, 0.0, 0.0, 0.02])
+        result = scipy.optimize.minimize(model, start, method="L-BFGS-B", jac=model.gradient)
+        self.assertTrue(result.success)
+        self.assertFloatsAlmostEqual(np.abs(result.x[3]), trail.length, rtol=None, atol=1.0)
+
+    def testProfiledChiSq(self):
+        """Test that the profiled chi-squared equals the full chi-squared at
+        the best-fit flux, and that its gradient is accurate.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+
+        # Evaluate away from the truth so the gradient is not near zero.
+        params = np.array([trail.center.x + 0.3, trail.center.y - 0.2, 0.9*trail.length, trail.angle + 0.05])
+        chiSq, gradient, flux = model.computeProfiledChiSq(params)
+        fullParams = np.insert(params, 2, flux)
+        self.assertFloatsAlmostEqual(chiSq, model(fullParams), rtol=1e-8)
+
+        # The flux minimizes chi-squared, so the flux partial vanishes there.
+        fullGradient = np.array(model.gradient(fullParams))
+        self.assertFloatsAlmostEqual(fullGradient[2], 0.0, atol=1e-8*np.max(np.abs(fullGradient)))
+        self.assertFloatsAlmostEqual(np.array(gradient), np.delete(fullGradient, 2),
+                                     rtol=1e-6, atol=1e-8*np.max(np.abs(fullGradient)))
+
+        h = 1e-4
+        gradNum = np.array([(model.computeProfiledChiSq(params + h*step)[0]
+                             - model.computeProfiledChiSq(params - h*step)[0])/(2*h)
+                            for step in np.identity(len(params))])
+        self.assertFloatsAlmostEqual(np.array(gradient), gradNum, rtol=None,
+                                     atol=1e-4*np.max(np.abs(gradNum)))
+
+    def testVeresFlux(self):
+        """Test that the fitted flux does not depend on the Naive flux.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record["ext_trailedSources_Naive_flux"] = 0.8*trail.instFlux
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_instFlux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
+
+    def testModelMasking(self):
+        """Test that the model leaves out non-finite and masked pixels.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        nPixels = exposure.image.array.size
+        params = np.array([trail.center.x, trail.center.y, trail.length, trail.angle])
+        _, _, flux = VeresModel(exposure).computeProfiledChiSq(params)
+
+        # One NaN pixel and a block of BAD garbage on the trail.
+        exposure.image.array[70, 70] = np.nan
+        exposure.image.array[72:76, 73:78] = 1e6
+        exposure.mask.array[72:76, 73:78] |= exposure.mask.getPlaneBitMask("BAD")
+
+        model = VeresModel(exposure, badMask=exposure.mask.getPlaneBitMask("BAD"))
+        self.assertEqual(model.numGoodPixels, nPixels - 21)
+        chiSq, gradient, maskedFlux = model.computeProfiledChiSq(params)
+        self.assertTrue(np.isfinite(chiSq))
+        self.assertTrue(np.all(np.isfinite(gradient)))
+        self.assertFloatsAlmostEqual(maskedFlux, flux, rtol=0.01)
+        naiveFlux, _ = model.computeFluxWithGradient(np.insert(params, 2, 1.0))
+        self.assertFloatsAlmostEqual(naiveFlux, flux, rtol=0.01)
+
+        # Without the mask bits only the NaN pixel is left out.
+        unmasked = VeresModel(exposure)
+        self.assertEqual(unmasked.numGoodPixels, nPixels - 1)
+        self.assertGreater(unmasked.computeProfiledChiSq(params)[2], 2*flux)
+
+    def testMaskedPluginFlux(self):
+        """Test that zeroed NO_DATA pixels on the trail do not bias the Naive
+        and Veres fluxes.
+        """
+        trail = TrailedSource(100000.0, 15.0, 0.7, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        exposure.image.array[70:74, 71:75] = 0.0
+        exposure.mask.array[70:74, 71:75] |= exposure.mask.getPlaneBitMask("NO_DATA")
+
+        self.plugins["ext_trailedSources_Naive"].measure(record, exposure)
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Naive_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Naive_flux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_instFlux"], trail.instFlux, rtol=0.01)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=0.3)
+        self.assertGreater(record["ext_trailedSources_Veres_rChiSq"], 0.8)
+        self.assertLess(record["ext_trailedSources_Veres_rChiSq"], 1.3)
+
+    def testLengthAngleRange(self):
+        """Test that a fit initialized with a negative length and an angle off
+        by pi reports a positive length and an angle in (-pi/2, pi/2].
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        record["ext_trailedSources_Naive_length"] *= -1
+        record["ext_trailedSources_Naive_angle"] += np.pi
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_angle"], 0.5, atol=0.02)
+
+    def testFlaggedCentroid(self):
+        """Test that a flagged slot centroid does not flag a successful fit.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record.set(record.getTable().getCentroidSlot().getFlagKey(), True)
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+
+    def testShapeGates(self):
+        """Test that sources that fail a shape cut against the PSF are not
+        fit.
+        """
+        # On a round PSF with sigma 2 pixels a 10 pixel trail has a major
+        # axis of sqrt(2**2 + 10**2/12) = 3.51 pixels, a minor axis of 2
+        # pixels, and an ellipticity of 1.76.
+        _, record, _ = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_skipped"])
+
+        for config in [dict(minEllipticityRatio=2.0),
+                       dict(minMajorAxisRatio=2.0),
+                       dict(minMinorAxisRatio=1.1),
+                       dict(maxMinorAxisRatio=0.9)]:
+            self.setUp()
+            _, record, _ = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0), **config)
+            self.assertFalse(record["ext_trailedSources_Naive_flag"])
+            self.assertTrue(record["ext_trailedSources_Veres_flag"], msg=config)
+            self.assertTrue(record["ext_trailedSources_Veres_flag_skipped"], msg=config)
+            self.assertTrue(np.isnan(record["ext_trailedSources_Veres_length"]))
+
+    def testNegativePeakGate(self):
+        """Test that a source with a negative peak is not fit.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        record.getFootprint().addPeak(75, 72, -100.0)
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_negativePeak"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_skipped"])
+
+    def testAxes(self):
+        """Test the major and minor axes of second moments.
+        """
+        self.assertFloatsAlmostEqual(np.array(getAxes(4.0, 1.0, 0.0)), np.array([2.0, 1.0]), rtol=1e-12)
+        self.assertFloatsAlmostEqual(np.array(getAxes(2.5, 2.5, 1.5)), np.array([2.0, 1.0]), rtol=1e-12)
+        self.assertFloatsAlmostEqual(np.array(getAxes(3.0, 3.0, 0.0)), np.sqrt([3.0, 3.0]), rtol=1e-12)
+        self.assertEqual(getAxes(1.0, 1.0, 1.0), (np.sqrt(2.0), 0.0))
+
+    def testFisherMatrix(self):
+        """Test the Fisher matrix against finite differences of the model.
+        """
+        trail = TrailedSource(100000.0, 20.0, 0.4, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+        sigma = model.sigma
+        y, x = np.mgrid[0:exposure.getHeight(), 0:exposure.getWidth()].astype(float)
+
+        def modelImage(p):
+            # Independent double-precision copy of the model.
+            xc, yc, flux, length, theta = p
+            xp = (x - xc)*np.cos(theta) + (y - yc)*np.sin(theta)
+            yp = (x - xc)*np.sin(theta) - (y - yc)*np.cos(theta)
+            return (flux*np.exp(-0.5*yp**2/sigma**2)
+                    * (erf((xp + length/2)/(np.sqrt(2)*sigma)) - erf((xp - length/2)/(np.sqrt(2)*sigma)))
+                    / (2*length*np.sqrt(2*np.pi)*sigma))
+
+        params = np.array([70.2, 69.9, 100000.0, 20.0, 0.4])
+        steps = np.array([1e-4, 1e-4, 1e-1, 1e-4, 1e-5])
+        columns = []
+        for k in range(5):
+            step = np.zeros(5)
+            step[k] = steps[k]
+            columns.append(((modelImage(params + step) - modelImage(params - step))/(2*steps[k])).ravel())
+        jacobian = np.array(columns).T
+        weight = 1.0/exposure.variance.array.astype(float).ravel()
+        expected = jacobian.T @ (jacobian*weight[:, None])
+        fisher = np.array(model.computeFisherMatrix(params))
+        # Compare each element to the scale set by its diagonal elements.
+        scale = np.sqrt(np.outer(np.diag(expected), np.diag(expected)))
+        self.assertFloatsAlmostEqual(fisher/scale, expected/scale, rtol=None, atol=1e-6)
+
+    def testVeresErrors(self):
+        """Test that the Veres uncertainties match the scatter of repeated
+        measurements, and that the sky errors follow the pixel errors.
+        """
+        trail = TrailedSource(20000.0, 15.0, 0.4, 70.0, 70.0)
+        self.dataset.addTrailedSource(trail)
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        task = self.makeSingleFrameMeasurementTask(config=config)
+        names = ["centroid_x", "instFlux", "length", "angle"]
+        values = {name: [] for name in names}
+        errors = {name: [] for name in names}
+        for seed in range(150):
+            exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=seed)
+            task.run(catalog, exposure)
+            record = catalog[0]
+            if record["ext_trailedSources_Veres_flag"]:
+                continue
+            for name in names:
+                values[name].append(record[f"ext_trailedSources_Veres_{name}"])
+                errors[name].append(record[f"ext_trailedSources_Veres_{name}Err"])
+        self.assertGreater(len(values["instFlux"]), 100)
+        for name in names:
+            ratio = np.std(values[name])/np.median(errors[name])
+            self.assertGreater(ratio, 0.75, msg=name)
+            self.assertLess(ratio, 1.3, msg=name)
+
+        scale = exposure.getWcs().getPixelScale(lsst.geom.Point2D(70.0, 70.0)).asDegrees()
+        self.assertFloatsAlmostEqual(np.hypot(record["ext_trailedSources_Veres_raErr"],
+                                              record["ext_trailedSources_Veres_decErr"]),
+                                     scale*np.hypot(record["ext_trailedSources_Veres_centroid_xErr"],
+                                                    record["ext_trailedSources_Veres_centroid_yErr"]),
+                                     rtol=1e-3)
+        sky = exposure.getWcs().pixelToSky(record["ext_trailedSources_Veres_centroid_x"],
+                                           record["ext_trailedSources_Veres_centroid_y"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_ra"], sky.getRa().asDegrees(),
+                                     rtol=1e-12)
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], exposure.image[
+            record.getFootprint().getBBox()].array.size)
+
+    def testNaiveRaDecErrUnits(self):
+        """Test that the Naive RA/Dec errors are in degrees.
+        """
+        _, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        scale = exposure.getWcs().getPixelScale(lsst.geom.Point2D(70.0, 70.0)).asDegrees()
+        xErr = record["base_SdssCentroid_xErr"]
+        yErr = record["base_SdssCentroid_yErr"]
+        self.assertFloatsAlmostEqual(np.hypot(record["ext_trailedSources_Naive_raErr"],
+                                              record["ext_trailedSources_Naive_decErr"]),
+                                     scale*np.hypot(xErr, yErr), rtol=1e-3)
+
+    def testNoNaiveFit(self):
+        """Test that a source without a Naive measurement is fit from its
+        footprint shape, without the shape cuts before the fit.
+        """
+        trail = TrailedSource(100000.0, 40.0, 0.3, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        record["ext_trailedSources_Naive_flux"] = np.nan
+        # The footprint is much wider than the PSF, so it would fail the
+        # minor axis cut.
+        plugin.config.maxMinorAxisRatio = 1.1
+        plugin.measure(record, exposure)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_noNaive"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_skipped"])
+        self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 2)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], trail.length, atol=1.0)
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_angle"], trail.angle, atol=0.02)
+
+    def testNoNaiveGates(self):
+        """Test that a source without a Naive measurement is not fit if its
+        footprint has a negative peak.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 40.0, 0.3, 70.0, 70.0))
+        record["ext_trailedSources_Naive_flux"] = np.nan
+        record.getFootprint().addPeak(60, 60, -500.0)
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_negativePeak"])
+        self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 0)
+
+    def testRejectedModelShape(self):
+        """Test that a fit whose model fails the shape cuts is rejected.
+        """
+        # The model of a 10 pixel trail on a round PSF with sigma 2 pixels
+        # has a major axis of 3.51 pixels, below 2 times the PSF major axis.
+        # The Naive moments fail the same cut; without a Naive measurement
+        # nothing stops the fit.
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.3, 70.0, 70.0),
+                                                  minMajorAxisRatio=2.0, doClearRejectedFits=False)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_skipped"])
+        record["ext_trailedSources_Naive_flux"] = np.nan
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 2)
+        length = record["ext_trailedSources_Veres_length"]
+        self.assertLess(record["ext_trailedSources_Veres_lengthErr"], length)
+        moments = getTrailMoments(length, record["ext_trailedSources_Veres_angle"],
+                                  VeresModel(exposure).sigma)
+        self.assertFalse(plugin._isTrailShape(moments, exposure.getPsf()))
+
+    def testTrailMoments(self):
+        """Test the second moments of the trail model against its image.
+        """
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        model = VeresModel(exposure)
+        length, angle = 20.0, 0.4
+        image = model.computeModelImage([70.0, 70.0, 1.0, length, angle]).array.astype(float)
+        y, x = np.mgrid[0:image.shape[0], 0:image.shape[1]].astype(float)
+        total = image.sum()
+        dx, dy = x - 70.0, y - 70.0
+        measured = [(image*dx*dx).sum()/total, (image*dy*dy).sum()/total, (image*dx*dy).sum()/total]
+        expected = getTrailMoments(length, angle, model.sigma)
+        self.assertFloatsAlmostEqual(np.array(measured), np.array(expected), atol=1e-3)
+
+    def testFootprintShapeFitValues(self):
+        """Test the footprint-shape starting point of a rectangle.
+        """
+        box = lsst.geom.Box2I(lsst.geom.Point2I(10, 20), lsst.geom.Extent2I(40, 4))
+        footprint = afwDetection.Footprint(afwGeom.SpanSet(box))
+        # Pixel positions of a 40 x 4 rectangle have variances (40**2 - 1)/12
+        # and (4**2 - 1)/12.
+        initialFit = getFootprintShapeFit(footprint, 2.0)
+        self.assertFloatsAlmostEqual(np.array(initialFit), np.array([29.5, 21.5, np.sqrt(40**2 - 4**2), 0.0]),
+                                     atol=1e-10)
+        circle = afwDetection.Footprint(afwGeom.SpanSet.fromShape(8).shiftedBy(50, 50))
+        self.assertFloatsAlmostEqual(getFootprintShapeFit(circle, 2.0)[2], 1.0, atol=1e-10)
+
+    def testNonConvergenceFlags(self):
+        """Test that the plugin sets its flags when the optimizer does not
+        converge.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+        failed = scipy.optimize.OptimizeResult(success=False)
+        with unittest.mock.patch.object(scipy.optimize, "minimize", return_value=failed):
+            plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_nonConvergence"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_noNaive"])
+
+    def testSkipFlags(self):
+        """Test that records with a skipFlags flag set are not measured by
+        either plugin.
+        """
+        self.dataset.addTrailedSource(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        schema = TrailedTestDataset.makeMinimalSchema()
+        schema.addField("sky_source", type="Flag", doc="Sky source.")
+        config = self.makeSingleFrameMeasurementConfig(
+            plugin="ext_trailedSources_Veres",
+            dependencies=("base_SdssCentroid", "base_SdssShape", "ext_trailedSources_Naive"))
+        config.slots.shape = "base_SdssShape"
+        config.plugins["ext_trailedSources_Naive"].skipFlags = ["sky_source"]
+        config.plugins["ext_trailedSources_Veres"].skipFlags = ["sky_source"]
+        task = self.makeSingleFrameMeasurementTask(config=config, schema=schema)
+        exposure, catalog = self.dataset.realize(10.0, task.schema, randomSeed=0)
+        catalog[0]["sky_source"] = True
+        task.run(catalog, exposure)
+        record = catalog[0]
+        for name in ("Naive", "Veres"):
+            self.assertTrue(record[f"ext_trailedSources_{name}_flag"])
+            self.assertTrue(record[f"ext_trailedSources_{name}_flag_excluded"])
+            self.assertTrue(np.isnan(record[f"ext_trailedSources_{name}_length"]))
+        self.assertEqual(record["ext_trailedSources_Naive_algorithmKey"], 0)
+        self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 0)
+        self.assertEqual(record["ext_trailedSources_Veres_algorithmKey"], 0)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_algorithm"])
+
+        config.plugins["ext_trailedSources_Veres"].skipFlags = ["not_a_field"]
+        with self.assertRaises(LookupError):
+            self.makeSingleFrameMeasurementTask(config=config, schema=TrailedTestDataset.makeMinimalSchema())
+
+    def testRejectedLengthErr(self):
+        """Test that a fit with a large length uncertainty is rejected, and
+        that its values are cleared only if doClearRejectedFits is set.
+        """
+        trail = TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0)
+        _, record, _ = self._runVeres(trail, maxLengthErrRatio=1e-6)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_nonConvergence"])
+        for field in ("length", "instFlux", "centroid_x", "ra", "lengthErr", "chi2"):
+            self.assertTrue(np.isnan(record[f"ext_trailedSources_Veres_{field}"]), msg=field)
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], 0)
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, maxLengthErrRatio=1e-6, doClearRejectedFits=False)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
+        self.assertGreater(record["ext_trailedSources_Veres_npixels"], 0)
+
+    def testRejectedFluxSignalToNoise(self):
+        """Test that a fit is accepted only if its flux signal-to-noise
+        ratio is above minFluxSignalToNoise.
+        """
+        trail = TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0)
+        _, record, _ = self._runVeres(trail)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        snr = record["ext_trailedSources_Veres_instFlux"]/record["ext_trailedSources_Veres_instFluxErr"]
+        self.assertGreater(snr, 10.0)
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, minFluxSignalToNoise=0.99*snr)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_rejected"])
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, minFluxSignalToNoise=1.01*snr)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_algorithm"])
+        self.assertTrue(np.isnan(record["ext_trailedSources_Veres_instFlux"]))
+
+    def testFailClearsValues(self):
+        """Test that a fit that raises leaves no values.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(np.isfinite(record["ext_trailedSources_Veres_length"]))
+        plugin.fail(record)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(np.isnan(record["ext_trailedSources_Veres_length"]))
+        self.assertEqual(record["ext_trailedSources_Veres_npixels"], 0)
+
+    def testRejectedNonFiniteErrors(self):
+        """Test that a fit whose Fisher matrix cannot be inverted is
+        rejected.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_rejected"])
+
+        nan = np.full((5, 5), np.nan)
+        with unittest.mock.patch("lsst.meas.extensions.trailedSources.VeresPlugin._invertFisher",
+                                 return_value=nan):
+            plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+
+    def testEndPointFlags(self):
+        """Test the edge and off-image checks of trail end points.
+        """
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        edgeBit = exposure.mask.getPlaneBitMask("EDGE")
+        exposure.mask[lsst.geom.Point2I(100, 30)] = edgeBit
+        self.assertEqual(getEndPointFlags(exposure, 40.0, 30.0, 60.0, 30.0), (False, False))
+        self.assertEqual(getEndPointFlags(exposure, 40.0, 30.0, 100.3, 29.8), (True, False))
+        # Pixel 0 spans -0.5 to 0.5.
+        self.assertEqual(getEndPointFlags(exposure, -0.4, 30.0, 60.0, 30.0), (False, False))
+        self.assertEqual(getEndPointFlags(exposure, -0.6, 30.0, 60.0, 30.0), (True, True))
+        self.assertEqual(getEndPointFlags(exposure, 40.0, 30.0, 60.0, 139.6), (True, True))
+
+    def testPluginEdgeFlag(self):
+        """Test that a fitted end point on an EDGE pixel sets flag_edge
+        without failing the fit.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        self.assertFalse(record["ext_trailedSources_Veres_flag_edge"])
+        end = lsst.geom.Point2I(lsst.geom.Point2D(record["ext_trailedSources_Veres_x1"],
+                                                  record["ext_trailedSources_Veres_y1"]))
+        exposure.mask[end] |= exposure.mask.getPlaneBitMask("EDGE")
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_edge"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_off_image"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+
+    def testFinalAlgorithm(self):
+        """Test that algorithmKey and flag_algorithm give the fit's result for
+        sources that are fit, and the Naive result otherwise.
+        """
+        prefix = "ext_trailedSources_Veres_"
+        trail = TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0)
+        plugin, record, exposure = self._runVeres(trail)
+        self.assertEqual(record[prefix + "algorithmKey"], 3)
+        self.assertFalse(record[prefix + "flag_algorithm"])
+
+        # Not fit: a successful Naive measurement that fails the ellipticity
+        # cut (1.76 for this trail).
+        self.setUp()
+        _, record, _ = self._runVeres(trail, minEllipticityRatio=2.0)
+        self.assertTrue(record[prefix + "flag_skipped"])
+        self.assertEqual(record[prefix + "algorithmKey"], record["ext_trailedSources_Naive_algorithmKey"])
+        self.assertIn(record[prefix + "algorithmKey"], (1, 2))
+        self.assertFalse(record[prefix + "flag_algorithm"])
+
+        # A rejected fit.
+        self.setUp()
+        _, record, _ = self._runVeres(trail, maxLengthErrRatio=1e-6)
+        self.assertEqual(record[prefix + "algorithmKey"], 3)
+        self.assertTrue(record[prefix + "flag_algorithm"])
+
+        # A fit that does not converge, and one that raises.
+        self.setUp()
+        plugin, record, exposure = self._runVeres(trail)
+        failed = scipy.optimize.OptimizeResult(success=False)
+        with unittest.mock.patch.object(scipy.optimize, "minimize", return_value=failed):
+            plugin.measure(record, exposure)
+        self.assertEqual(record[prefix + "algorithmKey"], 3)
+        self.assertTrue(record[prefix + "flag_algorithm"])
+        plugin.measure(record, exposure)
+        self.assertFalse(record[prefix + "flag_algorithm"])
+        with unittest.mock.patch.object(scipy.optimize, "minimize", side_effect=RuntimeError("fit")):
+            with self.assertRaises(RuntimeError):
+                plugin.measure(record, exposure)
+        self.assertEqual(record[prefix + "algorithmKey"], 3)
+        self.assertTrue(record[prefix + "flag_algorithm"])
+
+    def testRaDecCov(self):
+        """Test the sky covariance against the pixel covariance.
+        """
+        _, record, exposure = self._runVeres(TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0))
+        prefix = "ext_trailedSources_Veres_"
+        xErr, yErr = record[prefix + "centroid_xErr"], record[prefix + "centroid_yErr"]
+        xyCov = record[prefix + "centroid_x_y_Cov"]
+        pixelCov = np.array([[xErr**2, xyCov], [xyCov, yErr**2]])
+        center = lsst.geom.Point2D(record[prefix + "centroid_x"], record[prefix + "centroid_y"])
+        jacobian = exposure.getWcs().linearizePixelToSky(center, lsst.geom.degrees).getLinear().getMatrix()
+        skyCov = jacobian @ pixelCov @ jacobian.T
+        self.assertFloatsAlmostEqual(record[prefix + "ra_dec_Cov"], skyCov[0, 1], rtol=1e-10)
+        self.assertFloatsAlmostEqual(record[prefix + "raErr"]**2, skyCov[0, 0], rtol=1e-10)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
