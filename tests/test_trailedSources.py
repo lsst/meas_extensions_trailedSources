@@ -880,6 +880,28 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_length"], 10.0, atol=0.3)
         self.assertGreater(record["ext_trailedSources_Veres_npixels"], 0)
 
+    def testRejectedFluxSignalToNoise(self):
+        """Test that a fit is accepted only if its flux signal-to-noise
+        ratio is above minFluxSignalToNoise.
+        """
+        trail = TrailedSource(100000.0, 10.0, 0.5, 70.0, 70.0)
+        _, record, _ = self._runVeres(trail)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        snr = record["ext_trailedSources_Veres_instFlux"]/record["ext_trailedSources_Veres_instFluxErr"]
+        self.assertGreater(snr, 10.0)
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, minFluxSignalToNoise=0.99*snr)
+        self.assertFalse(record["ext_trailedSources_Veres_flag"])
+        self.assertFalse(record["ext_trailedSources_Veres_flag_rejected"])
+
+        self.setUp()
+        _, record, _ = self._runVeres(trail, minFluxSignalToNoise=1.01*snr)
+        self.assertTrue(record["ext_trailedSources_Veres_flag"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertTrue(record["ext_trailedSources_Veres_flag_algorithm"])
+        self.assertTrue(np.isnan(record["ext_trailedSources_Veres_instFlux"]))
+
     def testFailClearsValues(self):
         """Test that a fit that raises leaves no values.
         """
