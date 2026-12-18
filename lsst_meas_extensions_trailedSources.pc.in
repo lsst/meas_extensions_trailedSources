@@ -1,7 +1,6 @@
 prefix=${pcfiledir}/../..
 includedir=${prefix}/include
 libdir=${prefix}/lib
-doxygen_tag=${prefix}/doc/meas_extensions_trailedSources.tag
 lsst_build_requires=pybind11 python3 lsst_pex_config lsst_afw lsst_geom lsst_meas_base
 
 Name: lsst_meas_extensions_trailedSources
