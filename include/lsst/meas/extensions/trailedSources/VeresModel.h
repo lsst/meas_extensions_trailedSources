@@ -63,8 +63,10 @@ public:
      *
      * @param data Exposure passed from the measurement task.
      * @param badMask Mask bits of pixels to leave out.
+     * @param widthRatio Width of the model across the trail, as a multiple of
+     *     the PSF width.
      */
-    explicit VeresModel(ExposureF const& data, afw::image::MaskPixel badMask = 0);
+    explicit VeresModel(ExposureF const& data, afw::image::MaskPixel badMask = 0, double widthRatio = 1.0);
 
     VeresModel(VeresModel const &) = default;
     VeresModel(VeresModel &&) = default;
@@ -164,7 +166,7 @@ public:
     /// Compute an image for a trail generated from the Veres model.
     std::shared_ptr<ImageF> computeModelImage(std::vector<double> const& params) const;
 
-    /// Return the PSF sigma.
+    /// Return the Gaussian sigma of the model across the trail [pixels].
     double getSigma() const noexcept { return _sigma; }
 
     /// Return the number of pixels used in the sums over pixels.
@@ -205,7 +207,7 @@ private:
             double x, double y, double xc, double yc,
             double flux, double length, double theta) const noexcept;
 
-    double _sigma;           // PSF sigma
+    double _sigma;           // Gaussian sigma of the model across the trail
     lsst::geom::Box2I _bbox; // Data bounding box
     ImageF::Array _data;     // Image array of exposure
     ndarray::Array<double, 2, 2> _weight; // Inverse variance, zero for pixels left out

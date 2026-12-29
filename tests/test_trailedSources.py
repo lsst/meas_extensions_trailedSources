@@ -745,9 +745,9 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         trail = TrailedSource(100000.0, 40.0, 0.3, 70.0, 70.0)
         plugin, record, exposure = self._runVeres(trail)
         record["ext_trailedSources_Naive_flux"] = np.nan
-        # The footprint is much wider than the PSF, so it would fail the
-        # minor axis cut.
-        plugin.config.maxMinorAxisRatio = 1.1
+        # Neither the footprint nor the fitted model would pass this cut, which
+        # applies only to the moments of a Naive measurement.
+        plugin.config.maxMinorAxisRatio = 0.9
         plugin.measure(record, exposure)
         self.assertFalse(record["ext_trailedSources_Veres_flag"])
         self.assertTrue(record["ext_trailedSources_Veres_flag_noNaive"])
@@ -788,6 +788,42 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
         moments = getTrailMoments(length, record["ext_trailedSources_Veres_angle"],
                                   VeresModel(exposure).sigma)
         self.assertFalse(plugin._isTrailShape(moments, exposure.getPsf()))
+
+    def testWidthRatio(self):
+        """Test the measured width of a trail, and that a trail much narrower
+        or wider than the PSF is rejected, even without a Naive measurement to
+        stop the fit.
+        """
+        psfShape = self.dataset.psfShape
+        for widthRatio, rejected in ((0.5, True), (1.0, False), (1.3, False), (1.7, True), (3.0, True)):
+            with self.subTest(widthRatio=widthRatio):
+                self.setUp()
+                self.dataset.psfShape = lsst.afw.geom.Quadrupole(psfShape.getParameterVector()*widthRatio**2)
+                plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 30.0, 0.3, 70.0, 70.0))
+                record["ext_trailedSources_Naive_flux"] = np.nan
+                plugin.config.doClearRejectedFits = False
+                plugin.measure(record, exposure)
+                self.assertEqual(record["ext_trailedSources_Veres_initialFit"], 2)
+                self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_widthRatio"], widthRatio,
+                                             rtol=0.05)
+                self.assertEqual(record["ext_trailedSources_Veres_flag_rejected"], rejected)
+                self.assertEqual(record["ext_trailedSources_Veres_flag_algorithm"], rejected)
+
+                plugin.config.doClearRejectedFits = True
+                plugin.measure(record, exposure)
+                for field in ("length", "widthRatio"):
+                    self.assertEqual(np.isnan(record[f"ext_trailedSources_Veres_{field}"]), rejected)
+
+    def testModelWidth(self):
+        """Test the second moment of the model across the trail.
+        """
+        exposure, _ = self.dataset.realize(10.0, self.dataset.makeMinimalSchema(), randomSeed=0)
+        sigma = VeresModel(exposure).sigma
+        model = VeresModel(exposure, widthRatio=2.0)
+        self.assertFloatsAlmostEqual(model.sigma, 2.0*sigma, rtol=1e-12)
+        image = model.computeModelImage([70.0, 70.0, 1.0, 20.0, 0.0]).array.astype(float)
+        y = np.arange(image.shape[0]) - 70.0
+        self.assertFloatsAlmostEqual((image.sum(axis=1)*y**2).sum()/image.sum(), 4.0*sigma**2, rtol=1e-3)
 
     def testTrailMoments(self):
         """Test the second moments of the trail model against its image.

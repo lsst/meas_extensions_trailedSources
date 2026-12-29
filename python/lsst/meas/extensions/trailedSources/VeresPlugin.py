@@ -66,15 +66,17 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         check=lambda x: x >= 0,
     )
     minMinorAxisRatio = Field(
-        doc="Only fit sources that are a reasonable width on their minor axis. Trailed sources should "
-            "still be PSF-like perpendicular to the trail, and narrower sources are likely artifacts.",
+        doc="Before the fit, skip sources whose second moments have a minor axis below this multiple of the "
+            "PSF minor axis. Not applied to sources without a Naive measurement. Skipped sources get "
+            "flag_skipped.",
         dtype=float,
         default=0.75,
         check=lambda x: x >= 0,
     )
     maxMinorAxisRatio = Field(
-        doc="Only fit sources that are a reasonable width on their minor axis. Trailed sources should "
-            "still be PSF-like perpendicular to the trail.",
+        doc="Before the fit, skip sources whose second moments have a minor axis above this multiple of the "
+            "PSF minor axis. Neighbors can widen the moments, so keep this looser than maxFitWidthRatio. "
+            "Not applied to sources without a Naive measurement. Skipped sources get flag_skipped.",
         dtype=float,
         default=2.0,
         check=lambda x: x > 0,
@@ -105,6 +107,20 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         dtype=float,
         default=10.0,
         check=lambda x: x >= 0,
+    )
+    minFitWidthRatio = Field(
+        doc="After the fit, reject trails with a measured widthRatio below this multiple of the PSF width. "
+            "Rejected fits get flag_rejected.",
+        dtype=float,
+        default=0.75,
+        check=lambda x: x >= 0,
+    )
+    maxFitWidthRatio = Field(
+        doc="After the fit, reject trails with a measured widthRatio above this multiple of the PSF width. "
+            "Rejected fits get flag_rejected.",
+        dtype=float,
+        default=1.4,
+        check=lambda x: x > 0,
     )
     doClearRejectedFits = Field(
         doc="Clear the measured values of fits that are rejected or raise, so that only accepted fits "
@@ -153,14 +169,19 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     A source is fit only if its footprint has no negative peak. The shape cuts
     compare the major and minor axes of second moments to those of the PSF at
     its average position: the source must be more elongated than the PSF
-    (``minEllipticityRatio``), longer (``minMajorAxisRatio``), and about as
-    wide (``minMinorAxisRatio``, ``maxMinorAxisRatio``). A source with a Naive
-    measurement is fit only if the adaptive moments the Naive measurement used
-    pass the shape cuts, and the fit starts from the Naive centroid, length,
-    and angle. A source without one starts from the centroid and shape of its
-    footprint; see
+    (``minEllipticityRatio``) and longer (``minMajorAxisRatio``). A source with
+    a Naive measurement is fit only if the adaptive moments the Naive
+    measurement used pass the shape cuts and are about as wide as the PSF
+    (``minMinorAxisRatio``, ``maxMinorAxisRatio``), and the fit starts from the
+    Naive centroid, length, and angle. A source without one starts from the
+    centroid and shape of its footprint; see
     `~lsst.meas.extensions.trailedSources.utils.getFootprintShapeFit`. The
     ``initialFit`` field records which starting point was used.
+
+    The fit constrains the width of the model to be the PSF width. The width of
+    the trail is then measured separately: ``widthRatio`` is the model width,
+    as a multiple of the PSF width, that minimizes chi-squared with the fitted
+    centroid, length, and angle held fixed.
 
     The uncertainties come from the inverse of the Fisher matrix of all five
     parameters at the fit, so each one includes the uncertainty of the
@@ -168,7 +189,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     variance plane. A converged fit is rejected if it has a non-finite
     uncertainty, a length uncertainty above ``maxLengthErrRatio`` times the
     length, a flux signal-to-noise ratio of ``minFluxSignalToNoise`` or less,
-    or if the moments of the fitted model fail the shape cuts. A
+    a measured width outside ``minFitWidthRatio`` to ``maxFitWidthRatio``, or
+    if the moments of the fitted model fail the shape cuts. A
     rejected fit gets ``flag_rejected`` and the general failure flag. With
     ``doClearRejectedFits`` (the default), every measured value of a fit that
     is not accepted is cleared: the floating-point fields are NaN, ``npixels``
@@ -209,6 +231,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
                                        units="count")
         self.keyRChiSq = schema.addField(name + "_rChiSq", type="D", doc="Reduced chi-squared of fit")
         self.keyChi2 = schema.addField(name + "_chi2", type="D", doc="Chi-squared of fit")
+        self.keyWidthRatio = schema.addField(
+            name + "_widthRatio", type="D", doc="Width across the trail, as a multiple of the PSF width.")
         self.keyNpixels = schema.addField(name + "_npixels", type="I", doc="Number of pixels in the fit")
         self.keyXCErr = schema.addField(
             name + "_centroid_xErr", type="D", doc="Uncertainty of the trail centroid X coordinate.",
@@ -248,15 +272,16 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.NON_CONVERGE = flagDefs.add("flag_nonConvergence", "Optimizer did not converge")
         self.NO_NAIVE = flagDefs.add("flag_noNaive", "Naive measurement contains NaNs; the fit starts "
                                      "from the footprint shape")
-        self.SKIPPED = flagDefs.add("flag_skipped", "The source shape fails a cut against the PSF shape "
+        self.SKIPPED = flagDefs.add("flag_skipped", "The source moments fail a cut against the PSF shape "
                                     "(minEllipticityRatio, minMajorAxisRatio, minMinorAxisRatio, "
                                     "maxMinorAxisRatio); not fit")
         self.NEGATIVE_PEAK = flagDefs.add("flag_negativePeak", "The footprint has a negative peak "
                                           "(doSkipNegativePeaks); not fit")
         self.EXCLUDED = flagDefs.add("flag_excluded", "A flag in skipFlags is set; not fit")
         self.REJECTED = flagDefs.add("flag_rejected", "The fit has a non-finite uncertainty, fails "
-                                     "maxLengthErrRatio or minFluxSignalToNoise, or its model fails the "
-                                     "shape cuts")
+                                     "maxLengthErrRatio or minFluxSignalToNoise, its measured width is "
+                                     "outside minFitWidthRatio to maxFitWidthRatio, or its model fails the "
+                                     "shape cuts (minEllipticityRatio, minMajorAxisRatio)")
         self.EDGE = flagDefs.add("flag_edge", "A fitted end point is off the image or on an EDGE pixel")
         self.OFF_IMAGE = flagDefs.add("flag_off_image", "A fitted end point is off the image")
         self.ALGORITHM_FAILED = flagDefs.add("flag_algorithm", "The algorithm in algorithmKey failed, or "
@@ -322,7 +347,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             self.flagHandler.setValue(measRecord, self.NO_NAIVE.number, True)
 
         cutout = getMeasurementCutout(measRecord, exposure)
-        model = VeresModel(cutout, getBadMaskBits(cutout.mask, self.config.badMaskPlanes))
+        badMask = getBadMaskBits(cutout.mask, self.config.badMaskPlanes)
+        model = VeresModel(cutout, badMask)
         if hasNaive:
             params = np.array([xc, yc, length, theta])
             measRecord.set(self.keyInitialFit, 1)
@@ -376,6 +402,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         measRecord.set(self.keyTheta, theta_fit)
         measRecord.set(self.keyRChiSq, rChiSq)
         measRecord.set(self.keyChi2, results.fun)
+        widthRatio = self._measureWidthRatio(cutout, badMask, results.x)
+        measRecord.set(self.keyWidthRatio, widthRatio)
         measRecord.set(self.keyNpixels, model.numGoodPixels)
         measRecord.set(self.keyXCErr, xcErr)
         measRecord.set(self.keyYCErr, ycErr)
@@ -404,13 +432,41 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         modelMoments = getTrailMoments(length_fit, theta_fit, model.sigma)
         if (not np.all(np.isfinite(errors)) or lengthErr > self.config.maxLengthErrRatio*length_fit
                 or flux_fit <= self.config.minFluxSignalToNoise*fluxErr
-                or not self._isTrailShape(modelMoments, exposure.getPsf())):
+                or not self.config.minFitWidthRatio <= widthRatio <= self.config.maxFitWidthRatio
+                or not self._isTrailShape(modelMoments, exposure.getPsf(), checkMinorAxis=False)):
             self.flagHandler.setValue(measRecord, self.REJECTED.number, True)
             self.flagHandler.setValue(measRecord, self.FAILURE.number, True)
             if self.config.doClearRejectedFits:
                 self._clearValues(measRecord)
         else:
             self.flagHandler.setValue(measRecord, self.ALGORITHM_FAILED.number, False)
+
+    @staticmethod
+    def _measureWidthRatio(cutout, badMask, params):
+        """Measure the width of a fitted trail.
+
+        Parameters
+        ----------
+        cutout : `lsst.afw.image.ExposureF`
+            Pixels to fit.
+        badMask : `int`
+            Mask bits of pixels to leave out.
+        params : `numpy.ndarray`
+            Fitted centroid x, centroid y, length, and angle, which are held
+            fixed.
+
+        Returns
+        -------
+        widthRatio : `float`
+            Width of the best-fit model as a multiple of the PSF width, between
+            0.2 and 10.
+        """
+        def chiSq(logRatio):
+            return VeresModel(cutout, badMask, np.exp(logRatio)).computeProfiledChiSq(params)[0]
+
+        result = sciOpt.minimize_scalar(chiSq, bounds=(np.log(0.2), np.log(10.0)), method="bounded",
+                                        options={"xatol": 0.01})
+        return np.exp(result.x)
 
     def _clearValues(self, measRecord):
         """Clear the measured values of a fit.
@@ -427,7 +483,7 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.flagHandler.setValue(measRecord, self.EDGE.number, False)
         self.flagHandler.setValue(measRecord, self.OFF_IMAGE.number, False)
 
-    def _isTrailShape(self, moments, psf):
+    def _isTrailShape(self, moments, psf, checkMinorAxis=True):
         """Return whether second moments pass the shape cuts against the PSF.
 
         Parameters
@@ -436,11 +492,14 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
             Ixx, Iyy, Ixy of the source [pixels^2].
         psf : `lsst.afw.detection.Psf`
             PSF of the exposure.
+        checkMinorAxis : `bool`, optional
+            Whether to apply the minor axis cuts. The fitted model always has
+            the width of the PSF, so they do not apply to its moments.
 
         Returns
         -------
         isTrail : `bool`
-            Whether the source passes every shape cut.
+            Whether the moments pass the shape cuts.
         """
         psfShape = psf.computeShape(psf.getAveragePosition())
         psfMajor, psfMinor = getAxes(psfShape.getIxx(), psfShape.getIyy(), psfShape.getIxy())
@@ -449,7 +508,8 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         # multiplied out, so that a minor axis of zero passes it.
         return (major*psfMinor >= self.config.minEllipticityRatio*psfMajor*minor
                 and major >= self.config.minMajorAxisRatio*psfMajor
-                and self.config.minMinorAxisRatio*psfMinor <= minor <= self.config.maxMinorAxisRatio*psfMinor)
+                and (not checkMinorAxis or (self.config.minMinorAxisRatio*psfMinor <= minor
+                                            <= self.config.maxMinorAxisRatio*psfMinor)))
 
     def fail(self, measRecord, error=None):
         """Record failure

@@ -40,8 +40,9 @@ using std::sin, std::cos, std::sqrt, std::exp, std::erf;
 
 VeresModel::VeresModel(
     ExposureF const& data,
-    afw::image::MaskPixel badMask
-) : _sigma(data.getPsf()->computeShape(data.getPsf()->getAveragePosition()).getTraceRadius()),
+    afw::image::MaskPixel badMask,
+    double widthRatio
+) : _sigma(widthRatio * data.getPsf()->computeShape(data.getPsf()->getAveragePosition()).getTraceRadius()),
     _bbox(data.getBBox()),
     _data(data.getMaskedImage().getImage()->getArray()),
     _weight(ndarray::allocate(_bbox.getHeight(), _bbox.getWidth())),

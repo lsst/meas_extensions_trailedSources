@@ -46,8 +46,8 @@ void wrapVeresModel(cpputils::python::WrapperCollection& wrappers) {
     wrappers.wrapType(
         py::classh<VeresModel>(wrappers.module, "VeresModel"),
         [](auto & mod, auto & cls) {
-            cls.def(py::init<afw::image::Exposure<float> const&, afw::image::MaskPixel>(), "data"_a,
-                    "badMask"_a = 0);
+            cls.def(py::init<afw::image::Exposure<float> const&, afw::image::MaskPixel, double>(),
+                    "data"_a, "badMask"_a = 0, "widthRatio"_a = 1.0);
             cls.def("__call__", &VeresModel::operator(), py::is_operator(), "params"_a);
             cls.def("gradient", &VeresModel::gradient, "params"_a);
             cls.def("computeFluxWithGradient", &VeresModel::computeFluxWithGradient, "params"_a);
