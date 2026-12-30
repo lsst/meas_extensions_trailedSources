@@ -21,6 +21,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 
+from astropy.stats import gaussian_sigma_to_fwhm
 import numpy as np
 import scipy.optimize as sciOpt
 
@@ -34,7 +35,7 @@ from lsst.meas.base import FlagHandler, FlagDefinitionList, SafeCentroidExtracto
 from ._trailedSources import VeresModel
 from .NaivePlugin import SingleFrameNaiveTrailPlugin
 from .utils import (getMeasurementCutout, getBadMaskBits, getAxes, getTrailMoments,
-                    getFootprintShapeFit, getEndPointFlags)
+                    getFootprintShapeFit, getEndPointFlags, getNearbyMaskFraction)
 
 __all__ = ("SingleFrameVeresTrailConfig", "SingleFrameVeresTrailPlugin")
 
@@ -122,6 +123,20 @@ class SingleFrameVeresTrailConfig(SingleFramePluginConfig):
         default=1.4,
         check=lambda x: x > 0,
     )
+    nearbyMaskPlanes = ListField(
+        doc="Mask planes of the pixels that count toward nearbyMaskFraction. Planes that are not defined "
+            "are ignored.",
+        dtype=str,
+        default=["NO_DATA", "BAD", "INTRP"],
+    )
+    nearbyMaskDistance = Field(
+        doc="Pixels with any of nearbyMaskPlanes set count toward nearbyMaskFraction if they are within this "
+            "distance of the trail, measured perpendicular to it, or in line with the trail and within this "
+            "distance of an end. In units of the PSF FWHM.",
+        dtype=float,
+        default=1.5,
+        check=lambda x: x >= 0,
+    )
     doClearRejectedFits = Field(
         doc="Clear the measured values of fits that are rejected or raise, so that only accepted fits "
             "have values. Set to False to keep them for inspection.",
@@ -183,6 +198,14 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
     as a multiple of the PSF width, that minimizes chi-squared with the fitted
     centroid, length, and angle held fixed.
 
+    The fit leaves out the pixels in ``badMaskPlanes``, so it cannot tell a
+    trail from an artifact around those pixels. ``nearbyMaskFraction`` is the
+    fraction of the fitted trail with a pixel in ``nearbyMaskPlanes`` directly
+    across from it, within ``nearbyMaskDistance``. Pixels in line with the
+    trail and within the same distance past its ends add to it. It is close to
+    0 for a long trail that crosses a masked column, and close to 1 for an
+    artifact along the edge of a masked region. It is not used to reject fits.
+
     The uncertainties come from the inverse of the Fisher matrix of all five
     parameters at the fit, so each one includes the uncertainty of the
     others. They assume independent Gaussian pixel noise described by the
@@ -233,6 +256,9 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         self.keyChi2 = schema.addField(name + "_chi2", type="D", doc="Chi-squared of fit")
         self.keyWidthRatio = schema.addField(
             name + "_widthRatio", type="D", doc="Width across the trail, as a multiple of the PSF width.")
+        self.keyNearbyMaskFraction = schema.addField(
+            name + "_nearbyMaskFraction", type="D",
+            doc="Fraction of the trail length that is near bad or interpolated pixels.")
         self.keyNpixels = schema.addField(name + "_npixels", type="I", doc="Number of pixels in the fit")
         self.keyXCErr = schema.addField(
             name + "_centroid_xErr", type="D", doc="Uncertainty of the trail centroid X coordinate.",
@@ -404,6 +430,11 @@ class SingleFrameVeresTrailPlugin(SingleFramePlugin):
         measRecord.set(self.keyChi2, results.fun)
         widthRatio = self._measureWidthRatio(cutout, badMask, results.x)
         measRecord.set(self.keyWidthRatio, widthRatio)
+        nearbyMaskFraction = getNearbyMaskFraction(
+            exposure.mask, getBadMaskBits(exposure.mask, self.config.nearbyMaskPlanes),
+            x0_fit, y0_fit, x1_fit, y1_fit,
+            self.config.nearbyMaskDistance*gaussian_sigma_to_fwhm*model.sigma)
+        measRecord.set(self.keyNearbyMaskFraction, nearbyMaskFraction)
         measRecord.set(self.keyNpixels, model.numGoodPixels)
         measRecord.set(self.keyXCErr, xcErr)
         measRecord.set(self.keyYCErr, ycErr)

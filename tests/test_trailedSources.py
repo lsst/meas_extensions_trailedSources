@@ -36,7 +36,8 @@ from lsst.meas.base.tests import AlgorithmTestCase
 from lsst.meas.extensions.trailedSources import SingleFrameNaiveTrailPlugin
 from lsst.meas.extensions.trailedSources import VeresModel
 from lsst.meas.extensions.trailedSources.utils import (getMeasurementCutout, getAxes, getEndPointFlags,
-                                                       getFootprintShapeFit, getTrailMoments)
+                                                       getFootprintShapeFit, getNearbyMaskFraction,
+                                                       getTrailMoments)
 from lsst.utils.tests import classParameters
 try:
     import lsst.meas.extensions.shapeHSM  # noqa: F401
@@ -813,6 +814,91 @@ class VeresTestCase(AlgorithmTestCase, lsst.utils.tests.TestCase):
                 plugin.measure(record, exposure)
                 for field in ("length", "widthRatio"):
                     self.assertEqual(np.isnan(record[f"ext_trailedSources_Veres_{field}"]), rejected)
+
+    def testNearbyMaskFraction(self):
+        """Test the fraction of a line that is near masked pixels.
+        """
+        # The origin is not zero, so that image and array positions differ.
+        mask = lsst.afw.image.Mask(lsst.geom.Box2I(lsst.geom.Point2I(100, 200), lsst.geom.Extent2I(80, 60)))
+        bit = mask.getPlaneBitMask("BAD")
+
+        def check(expected, x0, y0, x1, y1, distance=4.75):
+            for ends in ((x0, y0, x1, y1), (x1, y1, x0, y0)):
+                self.assertFloatsAlmostEqual(getNearbyMaskFraction(mask, bit, *ends, distance), expected,
+                                             rtol=1e-12)
+
+        check(0.0, 120.0, 230.0, 140.0, 230.0)
+        # A column across the line counts as its own width, two points.
+        mask.array[:, 30] = bit
+        check(2/41, 120.0, 230.0, 140.0, 230.0)
+        self.assertEqual(
+            getNearbyMaskFraction(mask, mask.getPlaneBitMask("CR"), 120.0, 230.0, 140.0, 230.0, 4.75), 0.0)
+        # Lines beside the column.
+        check(1.0, 134.0, 220.0, 134.0, 240.0)
+        check(1.0, 135.0, 220.0, 135.0, 240.0)
+        check(0.0, 135.5, 220.0, 135.5, 240.0)
+        # Positions off the image count as masked: the last of the 21 points,
+        # and the 9 past the end.
+        check(10/21, 170.25, 230.0, 179.75, 230.0)
+        check(1.0, 300.0, 230.0, 320.0, 230.0)
+        # Only 80 of 100000 pixels along the line are on the image.
+        self.assertGreater(getNearbyMaskFraction(mask, bit, -50000.0, 230.0, 50000.0, 230.0, 4.75), 0.999)
+
+        # A single pixel counts once, on the line or beside it.
+        mask.array[:, :] = 0
+        mask.array[30, 30] = bit
+        check(2/41, 120.0, 230.0, 140.0, 230.0)
+        check(2/41, 120.0, 227.0, 140.0, 227.0)
+        check(2/41, 127.0, 220.0, 127.0, 240.0)
+        check(0.0, 120.0, 224.5, 140.0, 224.5)
+        # A pixel past the end counts if it is in line and close enough.
+        check(2/21, 116.0, 230.0, 126.0, 230.0)
+        check(0.0, 116.0, 231.0, 126.0, 231.0)
+        check(0.0, 114.0, 230.0, 124.0, 230.0)
+        # A pixel 4.2 pixels from a diagonal line.
+        self.assertLess(getNearbyMaskFraction(mask, bit, 117.0, 223.0, 137.0, 243.0, 4.75), 0.08)
+        self.assertGreater(getNearbyMaskFraction(mask, bit, 117.0, 223.0, 137.0, 243.0, 4.75), 0.0)
+
+        # A line that continues from the end of a masked column.
+        mask.array[:30, 30] = bit
+        mask.array[30, 30] = 0
+        check(8/41, 130.0, 230.0, 130.0, 250.0)
+        # The fraction is at most 1.
+        mask.array[:, :] = bit
+        check(1.0, 120.0, 230.0, 140.0, 230.0)
+
+    def testNearbyMaskFractionPlugin(self):
+        """Test that the plugin measures the fraction of a trail that is near
+        masked pixels, and accepts the fit whatever its value.
+        """
+        plugin, record, exposure = self._runVeres(TrailedSource(100000.0, 40.0, 0.0, 70.0, 70.0))
+        self.assertEqual(record["ext_trailedSources_Veres_nearbyMaskFraction"], 0.0)
+        distance = 1.5*np.sqrt(8*np.log(2))*VeresModel(exposure).sigma
+
+        for plane in ("BAD", "INTRP"):
+            with self.subTest(plane=plane):
+                exposure.mask.array[:, :] = 0
+                exposure.mask.array[:, 70] |= exposure.mask.getPlaneBitMask(plane)
+                plugin.measure(record, exposure)
+                self.assertFalse(record["ext_trailedSources_Veres_flag"])
+                self.assertFloatsAlmostEqual(record["ext_trailedSources_Veres_nearbyMaskFraction"],
+                                             1/40.0, rtol=None, atol=0.015)
+
+        # A masked region along one side of the trail, inside and outside the
+        # distance.
+        for row, expected in ((int(70 + distance) - 1, 1.0), (int(70 + distance) + 3, 0.0)):
+            with self.subTest(row=row):
+                exposure.mask.array[:, :] = 0
+                exposure.mask.array[row:, :] |= exposure.mask.getPlaneBitMask("BAD")
+                plugin.measure(record, exposure)
+                self.assertFalse(record["ext_trailedSources_Veres_flag"])
+                self.assertEqual(record["ext_trailedSources_Veres_nearbyMaskFraction"], expected)
+
+        exposure.mask.array[:, :] = 0
+        plugin.config.maxFitWidthRatio = 0.76
+        plugin.measure(record, exposure)
+        self.assertTrue(record["ext_trailedSources_Veres_flag_rejected"])
+        self.assertTrue(np.isnan(record["ext_trailedSources_Veres_nearbyMaskFraction"]))
 
     def testModelWidth(self):
         """Test the second moment of the model across the trail.

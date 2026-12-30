@@ -23,7 +23,7 @@
 
 # Common functions for trail measurements
 __all__ = ("getMeasurementCutout", "getBadMaskBits", "getAxes", "getTrailMoments",
-           "getFootprintShapeFit", "getEndPointFlags")
+           "getFootprintShapeFit", "getEndPointFlags", "getNearbyMaskFraction")
 
 import numpy as np
 
@@ -84,6 +84,86 @@ def getEndPointFlags(exposure, x0, y0, x1, y1):
         return True, True
     edgeBit = getBadMaskBits(exposure.mask, ["EDGE"])
     return any((exposure.mask[pixel] & edgeBit) != 0 for pixel in pixels), False
+
+
+def getNearbyMaskFraction(mask, badMask, x0, y0, x1, y1, distance):
+    """Return the fraction of a trail that has masked pixels nearby.
+
+    Parameters
+    ----------
+    mask : `lsst.afw.image.Mask`
+        Mask of the image containing the trail.
+    badMask : `int`
+        Mask bits of the pixels to include in the check. Positions off the
+        image count as masked.
+    x0, y0, x1, y1 : `float`
+        Trail end points [pixels].
+    distance : `float`
+        Largest distance to a masked pixel that is nearby [pixels].
+
+    Returns
+    -------
+    fraction : `float`
+        Length along the line that has masked pixels nearby, as a fraction of
+        the length of the trail, from 0 to 1.
+
+    Notes
+    -----
+    A masked pixel beside the trail counts only at the points directly across
+    from it, so a masked column that crosses the trail at a right angle counts
+    as its own width. Masked pixels in line with the trail and within
+    ``distance`` past either end count at their own positions, which finds
+    defects that extend from the end of a masked column.
+    """
+    # At least two points per pixel.
+    nPoints = 2*int(np.ceil(np.hypot(x1 - x0, y1 - y0))) + 1
+    points = np.column_stack((np.linspace(x0, x1, nPoints), np.linspace(y0, y1, nPoints)))
+    # Points off the image are nearby without a check. A badly-measured trail
+    # can have a length that extends well off the image.
+    bbox = mask.getBBox()
+    points = points[np.all((points >= np.array(bbox.getMin()) - 0.5)
+                           & (points <= np.array(bbox.getMax()) + 0.5), axis=1)]
+
+    angle = np.arctan2(y1 - y0, x1 - x0)
+    along = np.array([np.cos(angle), np.sin(angle)])
+    across = np.array([-np.sin(angle), np.cos(angle)])
+    # At least two steps per pixel on each side, including the point itself
+    # and the full distance.
+    steps = np.linspace(-distance, distance, 2*int(np.ceil(2*distance)) + 1)
+    beside = _isMasked(mask, badMask, points[:, np.newaxis] + np.outer(steps, across))
+    nNearby = nPoints - np.count_nonzero(~beside.any(axis=1))
+    # Two points per pixel past each end.
+    pastEnd = np.outer(np.arange(1, int(2*distance) + 1)/2, along)
+    nNearby += np.count_nonzero(_isMasked(mask, badMask, np.array([x0, y0]) - pastEnd))
+    nNearby += np.count_nonzero(_isMasked(mask, badMask, np.array([x1, y1]) + pastEnd))
+    return min(nNearby/nPoints, 1.0)
+
+
+def _isMasked(mask, badMask, positions):
+    """Return whether the pixels at an array of positions are masked.
+
+    Parameters
+    ----------
+    mask : `lsst.afw.image.Mask`
+        Mask of the image.
+    badMask : `int`
+        Mask bits to check.
+    positions : `numpy.ndarray` [`float`], (..., 2)
+        The x and y of each position [pixels].
+
+    Returns
+    -------
+    masked : `numpy.ndarray` [`bool`], (...)
+        Whether each position is off the image or on a pixel with any of the
+        bits set.
+    """
+    bbox = mask.getBBox()
+    pixels = np.floor(positions + 0.5).astype(int) - np.array(bbox.getMin())
+    onImage = np.all((pixels >= 0) & (pixels < np.array(bbox.getDimensions())), axis=-1)
+    masked = np.ones(onImage.shape, dtype=bool)
+    columns, rows = pixels[onImage].T
+    masked[onImage] = (mask.array[rows, columns] & badMask) != 0
+    return masked
 
 
 def _axisMoments(ixx, iyy, ixy):
